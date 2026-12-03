@@ -7,7 +7,7 @@ use anyhow::Context;
 use futures::StreamExt;
 use irc::client::Client;
 use irc::client::data::Config as IrcClientConfig;
-use irc::proto::{Command, Message as IrcMessage};
+use irc::proto::{Command, Message as IrcMessage, Response};
 use sha2::{Digest, Sha256};
 
 use crate::adapters::irc::IrcMessageSender;
@@ -82,6 +82,7 @@ impl IrcEntrypoint {
         let mut client = Client::from_config(self.client_config(client_cert)).await?;
         client.identify()?;
         let mut stream = client.stream()?;
+        let mut nickname = None;
         self.sender.connected(client.sender());
         tracing::info!(network = %self.config.name(), "connected to irc");
 
@@ -89,7 +90,7 @@ impl IrcEntrypoint {
             self.health
                 .record_healthy(&Network::Irc(self.config.name().clone()));
             tracing::debug!(network = %self.config.name(), "[RECV] {}", message.to_string().trim_end());
-            self.on_message(&client, message).await;
+            self.on_message(&client, &mut nickname, message).await;
         }
         Ok(())
     }
@@ -123,12 +124,25 @@ impl IrcEntrypoint {
         }
     }
 
-    async fn on_message(&self, client: &Client, message: IrcMessage) {
-        let me = client.current_nickname();
+    async fn on_message(
+        &self,
+        client: &Client,
+        nickname: &mut Option<String>,
+        message: IrcMessage,
+    ) {
+        let me = nickname
+            .as_deref()
+            .unwrap_or_else(|| client.current_nickname());
         let from = message.source_nickname();
         let from_me = from.is_some_and(|nick| nick.eq_ignore_ascii_case(me));
 
         match &message.command {
+            Command::Response(Response::RPL_WELCOME, args) => {
+                *nickname = args.first().cloned();
+            }
+            Command::NICK(new_nickname) if from_me => {
+                *nickname = Some(new_nickname.clone());
+            }
             Command::JOIN(channels, _, _) if from_me => {
                 for channel in channel_names(channels) {
                     tracing::info!(network = %self.config.name(), %channel, "joined");
