@@ -18,6 +18,7 @@ use crate::application::ports::{ConnectionHealth, DeliveryWaker};
 use crate::config::IrcNetworkConfig;
 use crate::domain::{
     Channel, IrcChannel, IrcChannelName, Message, MessageBody, MessageKind, Network,
+    ReceivedMessage,
 };
 
 pub struct IrcEntrypoint {
@@ -168,13 +169,13 @@ impl IrcEntrypoint {
         kind: MessageKind,
         body: MessageBody,
     ) {
-        let message = Message::new(
+        let message = ReceivedMessage::Readable(Message::new(
             Channel::Irc(IrcChannel::new(self.config.name().clone(), channel.clone())),
             None,
             nick.to_owned(),
             kind,
             body,
-        );
+        ));
         match self
             .store_received_message
             .handle(StoreReceivedMessage { message })

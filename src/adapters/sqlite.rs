@@ -10,8 +10,9 @@ use crate::application::ports::{MessageRepository, QueueStatsReader, StoreOutcom
 use crate::domain::metrics::PendingDestination;
 use crate::domain::time::DateTime;
 use crate::domain::{
-    Channel, Delivery, IrcChannel, IrcChannelName, IrcNetworkName, MatrixEventId, MatrixRoom,
-    Message, MessageBody, MessageId, MessageKind, Network,
+    Channel, Delivery, EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName,
+    IrcNetworkName, MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
+    Network, ReceivedMessage,
 };
 
 const SCHEMA: &str = "
@@ -118,14 +119,15 @@ impl MessageRepository for SqliteMessageRepository {
     async fn store(
         &self,
         id: MessageId,
-        message: &Message,
+        message: &ReceivedMessage,
         destination: &Channel,
         now: DateTime,
     ) -> anyhow::Result<StoreOutcome> {
         let message = message.clone();
-        let (source_network, source_channel) = channel_columns(message.source());
+        let (source_network, source_channel) = channel_columns(&message.source());
         let (destination_network, destination_channel) = channel_columns(destination);
         self.with_conn(move |conn| {
+            let (kind, body) = content_columns(&message);
             let inserted = conn.execute(
                 "INSERT INTO messages
                      (id, source_network, source_channel, external_id, sender, kind, body,
@@ -139,8 +141,8 @@ impl MessageRepository for SqliteMessageRepository {
                     source_channel,
                     message.matrix_event_id().map(MatrixEventId::as_str),
                     message.sender(),
-                    kind_column(message.kind()),
-                    message.body().as_str(),
+                    kind,
+                    body,
                     now.unix_millis(),
                     destination_network,
                     destination_channel,
@@ -219,16 +221,16 @@ impl MessageRepository for SqliteMessageRepository {
             };
             Ok(Some(Delivery::new(
                 id_from_column(&id)?,
-                Message::new(
+                message_from_columns(
                     channel_from_columns(&source_network, source_channel)?,
                     matrix_event_id
                         .as_deref()
                         .map(MatrixEventId::new)
                         .transpose()?,
                     sender,
-                    kind_from_column(&kind)?,
-                    MessageBody::new(&body)?,
-                ),
+                    &kind,
+                    &body,
+                )?,
                 destination,
                 attempts,
                 DateTime::from_unix_millis(next_attempt_at)
@@ -272,6 +274,20 @@ impl MessageRepository for SqliteMessageRepository {
         })
         .await
     }
+
+    async fn retry_now(&self, destination: &Channel, now: DateTime) -> anyhow::Result<()> {
+        let (network, channel) = channel_columns(destination);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE messages SET next_attempt_at = ?3
+                 WHERE destination_network = ?1 AND destination_channel = ?2
+                   AND status = 'pending' AND next_attempt_at > ?3",
+                params![network, channel, now.unix_millis()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -310,19 +326,50 @@ fn id_from_column(id: &str) -> anyhow::Result<MessageId> {
     Ok(MessageId::new(uuid))
 }
 
-fn kind_column(kind: MessageKind) -> &'static str {
-    match kind {
-        MessageKind::Normal => "normal",
-        MessageKind::Action => "action",
+fn content_columns(message: &ReceivedMessage) -> (&'static str, &str) {
+    match message {
+        ReceivedMessage::Readable(message) => {
+            let kind = match message.kind() {
+                MessageKind::Normal => "normal",
+                MessageKind::Action => "action",
+            };
+            (kind, message.body().as_str())
+        }
+        ReceivedMessage::Encrypted(message) => ("encrypted", message.event().as_str()),
     }
 }
 
-fn kind_from_column(kind: &str) -> anyhow::Result<MessageKind> {
-    match kind {
-        "normal" => Ok(MessageKind::Normal),
-        "action" => Ok(MessageKind::Action),
+fn message_from_columns(
+    source: Channel,
+    matrix_event_id: Option<MatrixEventId>,
+    sender: String,
+    kind: &str,
+    body: &str,
+) -> anyhow::Result<ReceivedMessage> {
+    let kind = match kind {
+        "normal" => MessageKind::Normal,
+        "action" => MessageKind::Action,
+        "encrypted" => {
+            let Channel::Matrix(room) = source else {
+                anyhow::bail!("encrypted message from {source}");
+            };
+            let event_id = matrix_event_id.context("encrypted message without an event id")?;
+            return Ok(ReceivedMessage::Encrypted(EncryptedMessage::new(
+                room,
+                event_id,
+                sender,
+                EncryptedMatrixEvent::new(body)?,
+            )));
+        }
         _ => anyhow::bail!("unknown message kind `{kind}`"),
-    }
+    };
+    Ok(ReceivedMessage::Readable(Message::new(
+        source,
+        matrix_event_id,
+        sender,
+        kind,
+        MessageBody::new(body)?,
+    )))
 }
 
 fn network_column(network: &Network) -> String {
@@ -357,14 +404,23 @@ fn channel_from_columns(network: &str, name: String) -> anyhow::Result<Channel> 
 mod tests {
     use super::*;
 
-    fn message(event_id: Option<&str>) -> Message {
-        Message::new(
+    fn message(event_id: Option<&str>) -> ReceivedMessage {
+        ReceivedMessage::Readable(Message::new(
             Channel::Matrix(MatrixRoom::new("!room:example.org").unwrap()),
             event_id.map(|id| MatrixEventId::new(id).unwrap()),
             "alice".into(),
             MessageKind::Action,
             MessageBody::new("waves").unwrap(),
-        )
+        ))
+    }
+
+    fn encrypted(event_id: &str) -> ReceivedMessage {
+        ReceivedMessage::Encrypted(EncryptedMessage::new(
+            MatrixRoom::new("!room:example.org").unwrap(),
+            MatrixEventId::new(event_id).unwrap(),
+            "alice".into(),
+            EncryptedMatrixEvent::new(r#"{"type":"m.room.encrypted"}"#).unwrap(),
+        ))
     }
 
     fn irc(channel: &str) -> Channel {
@@ -496,5 +552,65 @@ mod tests {
         assert!(repo.next_delivery(&irc("#a")).await.unwrap().is_none());
         assert_eq!(repo.delivery_status(first).as_deref(), Some("delivered"));
         assert_eq!(repo.delivery_status(second).as_deref(), Some("delivered"));
+    }
+
+    #[tokio::test]
+    async fn queues_encrypted_messages_in_order_with_readable_ones() {
+        let repo = SqliteMessageRepository::in_memory().unwrap();
+        let first = MessageId::generate();
+        let second = MessageId::generate();
+        repo.store(first, &encrypted("$encrypted"), &irc("#a"), at(0))
+            .await
+            .unwrap();
+        repo.store(second, &message(None), &irc("#a"), at(0))
+            .await
+            .unwrap();
+
+        let next = repo.next_delivery(&irc("#a")).await.unwrap().unwrap();
+        assert_eq!(
+            (next.id(), next.message()),
+            (first, &encrypted("$encrypted"))
+        );
+        assert_eq!(
+            repo.store(
+                MessageId::generate(),
+                &encrypted("$encrypted"),
+                &irc("#a"),
+                at(0)
+            )
+            .await
+            .unwrap(),
+            StoreOutcome::Duplicate
+        );
+        repo.mark_delivered(first, at(1)).await.unwrap();
+        let next = repo.next_delivery(&irc("#a")).await.unwrap().unwrap();
+        assert_eq!(next.id(), second);
+    }
+
+    #[tokio::test]
+    async fn retry_now_brings_forward_only_the_destinations_retries() {
+        let repo = SqliteMessageRepository::in_memory().unwrap();
+        let a = MessageId::generate();
+        let b = MessageId::generate();
+        for (id, destination) in [(a, irc("#a")), (b, irc("#b"))] {
+            repo.store(id, &message(None), &destination, at(0))
+                .await
+                .unwrap();
+            repo.schedule_retry(id, 3, at(60_000), "missing room key")
+                .await
+                .unwrap();
+        }
+
+        repo.retry_now(&irc("#a"), at(5_000)).await.unwrap();
+
+        let next_attempt_at = |destination| {
+            let repo = repo.clone();
+            async move {
+                let next = repo.next_delivery(&destination).await.unwrap().unwrap();
+                (next.attempts(), next.next_attempt_at())
+            }
+        };
+        assert_eq!(next_attempt_at(irc("#a")).await, (3, at(5_000)));
+        assert_eq!(next_attempt_at(irc("#b")).await, (3, at(60_000)));
     }
 }

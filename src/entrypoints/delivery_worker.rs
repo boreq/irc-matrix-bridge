@@ -62,6 +62,7 @@ async fn relay_pending(
                 .await?;
             match outcome {
                 RelayStoredMessageOutcome::Delivered => delivered += 1,
+                RelayStoredMessageOutcome::Skipped => {}
                 RelayStoredMessageOutcome::NothingPending => break,
                 RelayStoredMessageOutcome::RetryScheduled { at }
                 | RelayStoredMessageOutcome::NotDue { at } => {
@@ -87,10 +88,10 @@ mod tests {
 
     use super::*;
     use crate::adapters::sqlite::SqliteMessageRepository;
-    use crate::application::ports::{MessageRepository, MessageSender};
+    use crate::application::ports::{MessageDecryptor, MessageRepository, MessageSender};
     use crate::domain::{
-        Channel, Delivery, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message,
-        MessageBody, MessageId, MessageKind, RetryPolicy,
+        Channel, EncryptedMessage, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message,
+        MessageBody, MessageId, MessageKind, ReceivedMessage, RetryPolicy,
     };
 
     struct FakeSender {
@@ -100,15 +101,26 @@ mod tests {
 
     #[async_trait]
     impl MessageSender for FakeSender {
-        async fn send(&self, delivery: &Delivery) -> anyhow::Result<()> {
-            if delivery.destination() == &self.broken {
+        async fn send(
+            &self,
+            _: MessageId,
+            _: &Message,
+            destination: &Channel,
+        ) -> anyhow::Result<()> {
+            if destination == &self.broken {
                 anyhow::bail!("broken");
             }
-            self.sent
-                .lock()
-                .unwrap()
-                .push(delivery.destination().clone());
+            self.sent.lock().unwrap().push(destination.clone());
             Ok(())
+        }
+    }
+
+    struct NoDecryptor;
+
+    #[async_trait]
+    impl MessageDecryptor for NoDecryptor {
+        async fn decrypt(&self, _: &EncryptedMessage) -> anyhow::Result<Option<Message>> {
+            unimplemented!()
         }
     }
 
@@ -135,13 +147,13 @@ mod tests {
         let ok = irc("#ok");
         let repository = Arc::new(SqliteMessageRepository::in_memory().unwrap());
         for _ in 0..2 {
-            let message = Message::new(
+            let message = ReceivedMessage::Readable(Message::new(
                 Channel::Matrix(MatrixRoom::new("!room").unwrap()),
                 None,
                 "alice".into(),
                 MessageKind::Normal,
                 MessageBody::new("hello").unwrap(),
-            );
+            ));
             for destination in [&broken, &ok] {
                 repository
                     .store(
@@ -162,6 +174,7 @@ mod tests {
         let relay_stored_message = RelayStoredMessageHandler::new(
             repository,
             HashMap::from([(network.clone(), sender.clone() as Arc<dyn MessageSender>)]),
+            Arc::new(NoDecryptor),
             Arc::new(FixedClock {
                 now: DateTime::from_unix_millis(1_000).unwrap(),
             }),

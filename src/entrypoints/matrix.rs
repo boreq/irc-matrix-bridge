@@ -1,26 +1,37 @@
 use std::collections::HashSet;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use matrix_sdk::config::SyncSettings;
-use matrix_sdk::ruma::OwnedRoomId;
+use matrix_sdk::event_handler::RawEvent;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::member::StrippedRoomMemberEvent;
-use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent};
+use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
+use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Client, LoopCtrl, Room, RoomState};
 
+use crate::adapters::matrix::message_content;
+use crate::application::commands::retry_pending_messages::{
+    RetryPendingMessages, RetryPendingMessagesHandler,
+};
 use crate::application::commands::store_received_message::{
     StoreReceivedMessage, StoreReceivedMessageHandler,
 };
 use crate::application::ports::{ConnectionHealth, DeliveryWaker};
 use crate::domain::{
-    Channel, MatrixEventId, MatrixRoom, Message, MessageBody, MessageKind, Network,
+    Channel, EncryptedMatrixEvent, EncryptedMessage, MatrixEventId, MatrixRoom, Message, Network,
+    ReceivedMessage,
 };
+use crate::errors::Result;
 
 pub struct MatrixEntrypoint {
     pub client: Client,
     pub rooms: Vec<OwnedRoomId>,
     pub skip_backlog: bool,
     pub store_received_message: Arc<StoreReceivedMessageHandler>,
+    pub retry_pending_messages: Arc<RetryPendingMessagesHandler>,
     pub waker: Arc<dyn DeliveryWaker>,
     pub health: Arc<dyn ConnectionHealth>,
 }
@@ -36,7 +47,10 @@ impl MatrixEntrypoint {
 
         self.join_rooms().await;
         self.register_handlers();
+        tokio::join!(self.retry_when_room_keys_arrive(), self.sync());
+    }
 
+    async fn sync(&self) {
         loop {
             if let Err(error) = self
                 .client
@@ -49,6 +63,39 @@ impl MatrixEntrypoint {
                 tracing::warn!("matrix sync stopped: {error}, restarting");
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    async fn retry_when_room_keys_arrive(&self) {
+        let Some(room_keys) = self.client.encryption().room_keys_received_stream().await else {
+            tracing::warn!("no room key stream, undecryptable messages wait for their next retry");
+            return;
+        };
+        let mut room_keys = pin!(room_keys);
+        while let Some(keys) = room_keys.next().await {
+            let rooms: HashSet<OwnedRoomId> = match keys {
+                Ok(keys) => keys.into_iter().map(|key| key.room_id).collect(),
+                Err(_) => self.rooms.iter().cloned().collect(),
+            };
+            for room in rooms {
+                self.retry_pending_messages(&room).await;
+            }
+        }
+    }
+
+    async fn retry_pending_messages(&self, room_id: &RoomId) {
+        let room = match MatrixRoom::new(room_id.as_str()) {
+            Ok(room) => room,
+            Err(error) => {
+                tracing::error!(%room_id, "{error:#}");
+                return;
+            }
+        };
+        let command = RetryPendingMessages {
+            source: Channel::Matrix(room),
+        };
+        if let Err(error) = self.retry_pending_messages.handle(command).await {
+            tracing::error!(%room_id, "retrying pending messages failed: {error:#}");
         }
     }
 
@@ -91,6 +138,25 @@ impl MatrixEntrypoint {
             },
         );
 
+        let handler = self.store_received_message.clone();
+        let bridged = rooms.clone();
+        self.client.add_event_handler(
+            move |event: OriginalSyncRoomEncryptedEvent,
+                  raw: RawEvent,
+                  room: Room,
+                  client: Client| {
+                let handler = handler.clone();
+                let bridged = bridged.clone();
+                async move {
+                    if !bridged.contains(room.room_id()) || client.user_id() == Some(&event.sender)
+                    {
+                        return;
+                    }
+                    on_encrypted_message(event, raw, room, &handler).await;
+                }
+            },
+        );
+
         let waker = self.waker.clone();
         self.client.add_event_handler(
             move |event: StrippedRoomMemberEvent, room: Room, client: Client| {
@@ -122,40 +188,66 @@ async fn on_room_message(
     room: Room,
     handler: &StoreReceivedMessageHandler,
 ) {
-    let (kind, body) = match &event.content.msgtype {
-        MessageType::Emote(emote) => (MessageKind::Action, emote.body.clone()),
-        msgtype @ (MessageType::Image(_)
-        | MessageType::File(_)
-        | MessageType::Video(_)
-        | MessageType::Audio(_)) => (
-            MessageKind::Normal,
-            format!(
-                "[{}] {}",
-                msgtype.msgtype().trim_start_matches("m."),
-                msgtype.body()
-            ),
-        ),
-        msgtype => (MessageKind::Normal, msgtype.body().to_owned()),
-    };
-    let Ok(body) = MessageBody::new(&body) else {
+    let Some((kind, body)) = message_content(&event.content.msgtype) else {
         return;
     };
+    let sender = sender_name(&room, &event.sender).await;
+    let message = origin(&room, &event.event_id).map(|(source, event_id)| {
+        ReceivedMessage::Readable(Message::new(
+            Channel::Matrix(source),
+            Some(event_id),
+            sender,
+            kind,
+            body,
+        ))
+    });
+    store(message, &room, handler).await;
+}
 
-    let sender = match room.get_member_no_sync(&event.sender).await {
+async fn on_encrypted_message(
+    event: OriginalSyncRoomEncryptedEvent,
+    raw: RawEvent,
+    room: Room,
+    handler: &StoreReceivedMessageHandler,
+) {
+    let sender = sender_name(&room, &event.sender).await;
+    let message = origin(&room, &event.event_id).and_then(|(source, event_id)| {
+        Ok(ReceivedMessage::Encrypted(EncryptedMessage::new(
+            source,
+            event_id,
+            sender,
+            EncryptedMatrixEvent::new(raw.get())?,
+        )))
+    });
+    store(message, &room, handler).await;
+}
+
+async fn sender_name(room: &Room, user_id: &UserId) -> String {
+    match room.get_member_no_sync(user_id).await {
         Ok(Some(member)) => member.name().to_owned(),
-        _ => event.sender.localpart().to_owned(),
-    };
+        _ => user_id.localpart().to_owned(),
+    }
+}
 
-    let ids = MatrixRoom::new(room.room_id().as_str())
-        .and_then(|source| Ok((source, MatrixEventId::new(event.event_id.as_str())?)));
-    let (source, event_id) = match ids {
-        Ok(ids) => ids,
+fn origin(room: &Room, event_id: &EventId) -> Result<(MatrixRoom, MatrixEventId)> {
+    Ok((
+        MatrixRoom::new(room.room_id().as_str())?,
+        MatrixEventId::new(event_id.as_str())?,
+    ))
+}
+
+async fn store(
+    message: Result<ReceivedMessage>,
+    room: &Room,
+    handler: &StoreReceivedMessageHandler,
+) {
+    let message = match message {
+        Ok(message) => message,
         Err(error) => {
             tracing::error!(room_id = %room.room_id(), "{error:#}");
             return;
         }
     };
-    let message = Message::new(Channel::Matrix(source), Some(event_id), sender, kind, body);
     if let Err(error) = handler.handle(StoreReceivedMessage { message }).await {
         tracing::error!(room_id = %room.room_id(), "storing message failed: {error:#}");
     }

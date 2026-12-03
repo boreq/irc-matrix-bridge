@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use irc::client::Sender;
 
 use crate::application::ports::MessageSender;
-use crate::domain::{Channel, Delivery, IrcChannelName, Message};
+use crate::domain::{Channel, IrcChannelName, Message, MessageId};
 use crate::errors::{Error, Result};
 
 const MAX_TEXT_BYTES: usize = 350;
@@ -46,9 +46,14 @@ impl IrcMessageSender {
 
 #[async_trait]
 impl MessageSender for IrcMessageSender {
-    async fn send(&self, delivery: &Delivery) -> anyhow::Result<()> {
-        let Channel::Irc(destination) = delivery.destination() else {
-            bail!("{} is not an irc channel", delivery.destination());
+    async fn send(
+        &self,
+        _: MessageId,
+        message: &Message,
+        destination: &Channel,
+    ) -> anyhow::Result<()> {
+        let Channel::Irc(destination) = destination else {
+            bail!("{destination} is not an irc channel");
         };
         let channel = destination.name();
         let connection = self.connection.lock().unwrap();
@@ -60,7 +65,7 @@ impl MessageSender for IrcMessageSender {
             bail!("not joined to {channel}");
         }
 
-        for line in PrivmsgLines::new(delivery.message())?.lines() {
+        for line in PrivmsgLines::new(message)?.lines() {
             sender.send_privmsg(channel, line)?;
         }
         Ok(())
