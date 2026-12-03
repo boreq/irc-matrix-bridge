@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use matrix_sdk::ruma::RoomId;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
 
@@ -13,18 +14,20 @@ use irc_bridge::adapters::clock::SystemClock;
 use irc_bridge::adapters::config::TomlConfigLoader;
 use irc_bridge::adapters::connection_health::InMemoryConnectionHealth;
 use irc_bridge::adapters::irc::IrcMessageSender;
-use irc_bridge::adapters::matrix::MatrixMessageSender;
+use irc_bridge::adapters::matrix::{MatrixClientEventReader, MatrixMessageSender};
 use irc_bridge::adapters::sqlite::SqliteMessageRepository;
 use irc_bridge::adapters::waker::NotifyWaker;
+use irc_bridge::application::commands::process_matrix_inbox::ProcessMatrixInboxHandler;
+use irc_bridge::application::commands::receive_matrix_event::ReceiveMatrixEventHandler;
 use irc_bridge::application::commands::relay_stored_message::RelayStoredMessageHandler;
 use irc_bridge::application::commands::store_received_message::StoreReceivedMessageHandler;
 use irc_bridge::application::ports::{Clock, ConnectionHealth, DeliveryWaker, MessageSender};
 use irc_bridge::application::queries::bridge_metrics::BridgeMetricsHandler;
 use irc_bridge::application::queries::pending_destinations::PendingDestinationsHandler;
 use irc_bridge::domain::{Network, RetryPolicy};
-use irc_bridge::entrypoints::delivery_worker;
 use irc_bridge::entrypoints::irc::IrcEntrypoint;
 use irc_bridge::entrypoints::matrix::MatrixEntrypoint;
+use irc_bridge::entrypoints::{delivery_worker, matrix_inbox_worker};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -108,6 +111,23 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let inbox = Arc::new(Notify::new());
+    let receive_matrix_event = Arc::new(ReceiveMatrixEventHandler::new(
+        repository.clone(),
+        clock.clone(),
+    ));
+    let process_matrix_inbox = Arc::new(ProcessMatrixInboxHandler::new(
+        repository.clone(),
+        Arc::new(MatrixClientEventReader::new(matrix.client.clone())),
+        store_received_message,
+        clock.clone(),
+    ));
+    tasks.spawn(matrix_inbox_worker::run(
+        process_matrix_inbox,
+        inbox.clone(),
+        clock.clone(),
+    ));
+
     let pending_destinations = Arc::new(PendingDestinationsHandler::new(repository.clone()));
     let relay_stored_message = Arc::new(RelayStoredMessageHandler::new(
         repository,
@@ -137,7 +157,8 @@ async fn main() -> anyhow::Result<()> {
             client: matrix.client,
             rooms,
             skip_backlog: matrix.fresh_login,
-            store_received_message,
+            receive_matrix_event,
+            inbox,
             waker,
             health,
         }

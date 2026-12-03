@@ -2,7 +2,9 @@ use async_trait::async_trait;
 
 use crate::domain::metrics::PendingDestination;
 use crate::domain::time::DateTime;
-use crate::domain::{Channel, Delivery, Message, MessageId, Network};
+use crate::domain::{
+    Channel, Delivery, MatrixEventId, Message, MessageId, Network, ReceivedMatrixEvent,
+};
 use crate::errors::Result;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +38,27 @@ pub trait MessageRepository: Send + Sync {
     ) -> anyhow::Result<()>;
 
     async fn mark_failed(&self, id: MessageId, attempts: u32, error: &str) -> anyhow::Result<()>;
+}
+
+#[async_trait]
+pub trait MatrixInboxRepository: Send + Sync {
+    async fn append_to_inbox(&self, event: &ReceivedMatrixEvent) -> Result<()>;
+
+    async fn inbox(&self) -> Result<Vec<ReceivedMatrixEvent>>;
+
+    async fn remove_from_inbox(&self, event_id: &MatrixEventId) -> Result<()>;
+}
+
+#[async_trait]
+pub trait MatrixEventReader: Send + Sync {
+    async fn read(&self, event: &ReceivedMatrixEvent) -> Result<ReadMatrixEvent>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadMatrixEvent {
+    Message(Message),
+    NotRelayed,
+    Undecryptable,
 }
 
 #[async_trait]

@@ -6,12 +6,14 @@ use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use crate::application::ports::{MessageRepository, QueueStatsReader, StoreOutcome};
+use crate::application::ports::{
+    MatrixInboxRepository, MessageRepository, QueueStatsReader, StoreOutcome,
+};
 use crate::domain::metrics::PendingDestination;
 use crate::domain::time::DateTime;
 use crate::domain::{
     Channel, Delivery, IrcChannel, IrcChannelName, IrcNetworkName, MatrixEventId, MatrixRoom,
-    Message, MessageBody, MessageId, MessageKind, Network,
+    MegolmSessionId, Message, MessageBody, MessageId, MessageKind, Network, ReceivedMatrixEvent,
 };
 
 const SCHEMA: &str = "
@@ -37,6 +39,15 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS messages_pending
     ON messages (destination_network, destination_channel, seq) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS matrix_inbox (
+    seq          INTEGER PRIMARY KEY,
+    event_id     TEXT    NOT NULL UNIQUE,
+    room_id      TEXT    NOT NULL,
+    session_id   TEXT,
+    payload      TEXT    NOT NULL,
+    received_at  INTEGER NOT NULL
+);
 ";
 
 #[derive(Clone)]
@@ -318,6 +329,77 @@ impl QueueStatsReader for SqliteMessageRepository {
     }
 }
 
+#[async_trait]
+impl MatrixInboxRepository for SqliteMessageRepository {
+    async fn append_to_inbox(&self, event: &ReceivedMatrixEvent) -> crate::errors::Result<()> {
+        let event = event.clone();
+        Ok(self
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO matrix_inbox
+                         (event_id, room_id, session_id, payload, received_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (event_id) DO NOTHING",
+                    params![
+                        event.event_id().as_str(),
+                        event.room().id(),
+                        event.session_id().map(MegolmSessionId::as_str),
+                        event.payload(),
+                        event.received_at().unix_millis(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .await?)
+    }
+
+    async fn inbox(&self) -> crate::errors::Result<Vec<ReceivedMatrixEvent>> {
+        Ok(self
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT room_id, event_id, session_id, payload, received_at
+                     FROM matrix_inbox
+                     ORDER BY seq",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?;
+                rows.map(|row| {
+                    let (room, event_id, session_id, payload, received_at) = row?;
+                    Ok(ReceivedMatrixEvent::new(
+                        MatrixRoom::new(&room)?,
+                        MatrixEventId::new(&event_id)?,
+                        session_id
+                            .as_deref()
+                            .map(MegolmSessionId::new)
+                            .transpose()?,
+                        payload,
+                        DateTime::from_unix_millis(received_at)
+                            .with_context(|| format!("invalid timestamp {received_at}"))?,
+                    )?)
+                })
+                .collect()
+            })
+            .await?)
+    }
+
+    async fn remove_from_inbox(&self, event_id: &MatrixEventId) -> crate::errors::Result<()> {
+        let event_id = event_id.as_str().to_owned();
+        Ok(self
+            .with_conn(move |conn| {
+                conn.execute("DELETE FROM matrix_inbox WHERE event_id = ?1", [event_id])?;
+                Ok(())
+            })
+            .await?)
+    }
+}
+
 fn id_from_column(id: &str) -> anyhow::Result<MessageId> {
     let uuid = Uuid::parse_str(id).with_context(|| format!("invalid message id `{id}`"))?;
     Ok(MessageId::new(uuid))
@@ -511,5 +593,39 @@ mod tests {
         assert!(repo.next_delivery(&irc("#a")).await.unwrap().is_none());
         assert_eq!(repo.delivery_status(first).as_deref(), Some("delivered"));
         assert_eq!(repo.delivery_status(second).as_deref(), Some("failed"));
+    }
+
+    fn received(event_id: &str, session_id: Option<&str>, received_at: i64) -> ReceivedMatrixEvent {
+        ReceivedMatrixEvent::new(
+            MatrixRoom::new("!room:example.org").unwrap(),
+            MatrixEventId::new(event_id).unwrap(),
+            session_id.map(|id| MegolmSessionId::new(id).unwrap()),
+            format!(r#"{{"event_id":"{event_id}"}}"#),
+            at(received_at),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn inbox_keeps_arrival_order_across_reopen_until_events_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let repo = SqliteMessageRepository::open(&path).unwrap();
+        let first = received("$first", Some("session"), 5);
+        let second = received("$second", None, 1);
+        let third = received("$third", None, 3);
+        for event in [&first, &second, &third, &first] {
+            repo.append_to_inbox(event).await.unwrap();
+        }
+        drop(repo);
+        let repo = SqliteMessageRepository::open(&path).unwrap();
+
+        assert_eq!(
+            repo.inbox().await.unwrap(),
+            vec![first.clone(), second.clone(), third.clone()]
+        );
+
+        repo.remove_from_inbox(first.event_id()).await.unwrap();
+        assert_eq!(repo.inbox().await.unwrap(), vec![second, third]);
     }
 }

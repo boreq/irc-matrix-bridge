@@ -4,15 +4,25 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::ruma::api::client::session::login;
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+use matrix_sdk::ruma::events::room::message::{
+    MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
+};
+use matrix_sdk::ruma::events::{
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedTransactionId, RoomId};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::utils::UrlOrQuery;
-use matrix_sdk::{Client, RoomState};
+use matrix_sdk::{Client, Room, RoomState};
 
-use crate::application::ports::MessageSender;
+use crate::application::ports::{MatrixEventReader, MessageSender, ReadMatrixEvent};
 use crate::config::MatrixConfig;
-use crate::domain::{Channel, Delivery};
+use crate::domain::{
+    Channel, Delivery, MatrixEventId, MatrixRoom, Message, MessageBody, MessageKind,
+    ReceivedMatrixEvent,
+};
 
 pub struct MatrixConnection {
     pub client: Client,
@@ -142,4 +152,91 @@ impl MessageSender for MatrixMessageSender {
         .await?;
         Ok(())
     }
+}
+
+pub struct MatrixClientEventReader {
+    client: Client,
+}
+
+impl MatrixClientEventReader {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+
+    async fn read_event(&self, event: &ReceivedMatrixEvent) -> anyhow::Result<ReadMatrixEvent> {
+        let room_id = RoomId::parse(event.room().id())?;
+        let room = self
+            .client
+            .get_room(&room_id)
+            .with_context(|| format!("unknown room {room_id}"))?;
+
+        let raw: Raw<AnySyncTimelineEvent> = match event.session_id() {
+            None => Raw::from_json_string(event.payload().to_owned())?,
+            Some(_) => {
+                let encrypted = Raw::<OriginalSyncRoomEncryptedEvent>::from_json_string(
+                    event.payload().to_owned(),
+                )?;
+                let decrypted = room.decrypt_event(&encrypted, None).await?;
+                if decrypted.kind.is_utd() {
+                    return Ok(ReadMatrixEvent::Undecryptable);
+                }
+                decrypted.into_raw()
+            }
+        };
+
+        let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+            SyncMessageLikeEvent::Original(message),
+        ))) = raw.deserialize()
+        else {
+            return Ok(ReadMatrixEvent::NotRelayed);
+        };
+        Ok(match relayed_message(&message, &room).await? {
+            Some(message) => ReadMatrixEvent::Message(message),
+            None => ReadMatrixEvent::NotRelayed,
+        })
+    }
+}
+
+#[async_trait]
+impl MatrixEventReader for MatrixClientEventReader {
+    async fn read(&self, event: &ReceivedMatrixEvent) -> crate::errors::Result<ReadMatrixEvent> {
+        Ok(self.read_event(event).await?)
+    }
+}
+
+async fn relayed_message(
+    event: &OriginalSyncRoomMessageEvent,
+    room: &Room,
+) -> anyhow::Result<Option<Message>> {
+    let (kind, body) = match &event.content.msgtype {
+        MessageType::Emote(emote) => (MessageKind::Action, emote.body.clone()),
+        msgtype @ (MessageType::Image(_)
+        | MessageType::File(_)
+        | MessageType::Video(_)
+        | MessageType::Audio(_)) => (
+            MessageKind::Normal,
+            format!(
+                "[{}] {}",
+                msgtype.msgtype().trim_start_matches("m."),
+                msgtype.body()
+            ),
+        ),
+        msgtype => (MessageKind::Normal, msgtype.body().to_owned()),
+    };
+    let Ok(body) = MessageBody::new(&body) else {
+        return Ok(None);
+    };
+
+    let sender = match room.get_member_no_sync(&event.sender).await {
+        Ok(Some(member)) => member.name().to_owned(),
+        _ => event.sender.localpart().to_owned(),
+    };
+
+    Ok(Some(Message::new(
+        Channel::Matrix(MatrixRoom::new(room.room_id().as_str())?),
+        Some(MatrixEventId::new(event.event_id.as_str())?),
+        sender,
+        kind,
+        body,
+    )))
 }

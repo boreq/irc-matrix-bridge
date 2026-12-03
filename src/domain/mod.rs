@@ -335,6 +335,83 @@ impl MessageBody {
     }
 }
 
+const ROOM_KEY_WAIT: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedMatrixEvent {
+    room: MatrixRoom,
+    event_id: MatrixEventId,
+    session_id: Option<MegolmSessionId>,
+    payload: String,
+    received_at: DateTime,
+}
+
+impl ReceivedMatrixEvent {
+    pub fn new(
+        room: MatrixRoom,
+        event_id: MatrixEventId,
+        session_id: Option<MegolmSessionId>,
+        payload: String,
+        received_at: DateTime,
+    ) -> Result<Self> {
+        if payload.trim().is_empty() {
+            return Err(Error::Unknown(anyhow!(
+                "matrix event `{}` has an empty payload",
+                event_id.as_str()
+            )));
+        }
+        Ok(Self {
+            room,
+            event_id,
+            session_id,
+            payload,
+            received_at,
+        })
+    }
+
+    pub fn room(&self) -> &MatrixRoom {
+        &self.room
+    }
+
+    pub fn event_id(&self) -> &MatrixEventId {
+        &self.event_id
+    }
+
+    pub fn session_id(&self) -> Option<&MegolmSessionId> {
+        self.session_id.as_ref()
+    }
+
+    pub fn payload(&self) -> &str {
+        &self.payload
+    }
+
+    pub fn received_at(&self) -> DateTime {
+        self.received_at
+    }
+
+    pub fn room_key_wait_ends_at(&self) -> DateTime {
+        self.received_at + ROOM_KEY_WAIT
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MegolmSessionId {
+    id: String,
+}
+
+impl MegolmSessionId {
+    pub fn new(id: &str) -> Result<Self> {
+        if id.is_empty() {
+            return Err(Error::Unknown(anyhow!("megolm session id is empty")));
+        }
+        Ok(Self { id: id.to_owned() })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.id
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Channel {
     Matrix(MatrixRoom),
@@ -534,6 +611,40 @@ mod tests {
         for (name, valid) in cases {
             assert_eq!(BridgeName::new(name).is_ok(), valid, "{name:?}");
         }
+    }
+
+    #[test]
+    fn waits_five_minutes_for_a_room_key() {
+        let received_at = DateTime::from_unix_millis(0).unwrap();
+        let event = ReceivedMatrixEvent::new(
+            MatrixRoom::new("!room").unwrap(),
+            MatrixEventId::new("$event").unwrap(),
+            Some(MegolmSessionId::new("session").unwrap()),
+            "{}".into(),
+            received_at,
+        )
+        .unwrap();
+
+        assert_eq!(
+            event.room_key_wait_ends_at(),
+            received_at + Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn received_matrix_events_need_a_payload_and_session_ids_are_non_empty() {
+        assert!(MegolmSessionId::new("").is_err());
+        let event = |payload: &str| {
+            ReceivedMatrixEvent::new(
+                MatrixRoom::new("!room").unwrap(),
+                MatrixEventId::new("$event").unwrap(),
+                None,
+                payload.into(),
+                DateTime::from_unix_millis(0).unwrap(),
+            )
+        };
+        assert!(event(" ").is_err());
+        assert!(event("{}").is_ok());
     }
 
     #[test]
