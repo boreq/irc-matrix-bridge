@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::OwnedRoomId;
-use matrix_sdk::ruma::events::room::member::StrippedRoomMemberEvent;
+use matrix_sdk::ruma::events::room::member::{MembershipState, StrippedRoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent};
 use matrix_sdk::{Client, LoopCtrl, Room, RoomState};
 
@@ -28,9 +28,19 @@ pub struct MatrixEntrypoint {
 impl MatrixEntrypoint {
     pub async fn run(self) {
         if self.skip_backlog {
-            match self.client.sync_once(SyncSettings::default()).await {
-                Ok(_) => self.health.record_healthy(&Network::Matrix),
-                Err(error) => tracing::warn!("initial matrix sync failed: {error}"),
+            loop {
+                match self
+                    .client
+                    .sync_once(SyncSettings::default().timeout(Duration::ZERO))
+                    .await
+                {
+                    Ok(_) => {
+                        self.health.record_healthy(&Network::Matrix);
+                        break;
+                    }
+                    Err(error) => tracing::warn!("initial matrix sync failed: {error}"),
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
 
@@ -99,6 +109,8 @@ impl MatrixEntrypoint {
                 async move {
                     if Some(event.state_key.as_ref()) != client.user_id()
                         || !bridged.contains(room.room_id())
+                        || event.content.membership != MembershipState::Invite
+                        || room.state() != RoomState::Invited
                     {
                         return;
                     }
