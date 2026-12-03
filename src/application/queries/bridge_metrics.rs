@@ -83,7 +83,7 @@ mod tests {
     use crate::domain::time::DateTime;
     use crate::domain::{
         Bridge, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message, MessageBody,
-        MessageId, MessageKind, ReceivedMessage,
+        MessageId, MessageKind, ReceivedMessage, SenderName,
     };
 
     struct FixedClock {
@@ -128,7 +128,7 @@ mod tests {
             let message = ReceivedMessage::Readable(Message::new(
                 source,
                 None,
-                "alice".into(),
+                SenderName::new("alice").unwrap(),
                 MessageKind::Normal,
                 MessageBody::new("hello").unwrap(),
             ));

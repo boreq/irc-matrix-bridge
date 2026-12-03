@@ -241,7 +241,7 @@ impl ReceivedMessage {
         }
     }
 
-    pub fn sender(&self) -> &str {
+    pub fn sender(&self) -> &SenderName {
         match self {
             Self::Readable(message) => &message.sender,
             Self::Encrypted(message) => &message.sender,
@@ -253,7 +253,7 @@ impl ReceivedMessage {
 pub struct Message {
     source: Channel,
     matrix_event_id: Option<MatrixEventId>,
-    sender: String,
+    sender: SenderName,
     kind: MessageKind,
     body: MessageBody,
 }
@@ -262,7 +262,7 @@ impl Message {
     pub fn new(
         source: Channel,
         matrix_event_id: Option<MatrixEventId>,
-        sender: String,
+        sender: SenderName,
         kind: MessageKind,
         body: MessageBody,
     ) -> Self {
@@ -283,7 +283,7 @@ impl Message {
         self.matrix_event_id.as_ref()
     }
 
-    pub fn sender(&self) -> &str {
+    pub fn sender(&self) -> &SenderName {
         &self.sender
     }
 
@@ -311,7 +311,7 @@ impl Message {
 pub struct EncryptedMessage {
     room: MatrixRoom,
     event_id: MatrixEventId,
-    sender: String,
+    sender: SenderName,
     event: EncryptedMatrixEvent,
 }
 
@@ -319,7 +319,7 @@ impl EncryptedMessage {
     pub fn new(
         room: MatrixRoom,
         event_id: MatrixEventId,
-        sender: String,
+        sender: SenderName,
         event: EncryptedMatrixEvent,
     ) -> Self {
         Self {
@@ -338,7 +338,7 @@ impl EncryptedMessage {
         &self.event_id
     }
 
-    pub fn sender(&self) -> &str {
+    pub fn sender(&self) -> &SenderName {
         &self.sender
     }
 
@@ -399,6 +399,32 @@ impl MatrixEventId {
 
     pub fn as_str(&self) -> &str {
         &self.id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SenderName {
+    name: String,
+}
+
+impl SenderName {
+    pub fn new(name: &str) -> Result<Self> {
+        if name.trim().is_empty() {
+            return Err(Error::Unknown(anyhow!("sender name is empty")));
+        }
+        Ok(Self {
+            name: name.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for SenderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
     }
 }
 
@@ -591,7 +617,7 @@ mod tests {
         Message::new(
             irc("#channel"),
             None,
-            "alice".into(),
+            SenderName::new("alice").unwrap(),
             kind,
             MessageBody::new("hello").unwrap(),
         )
@@ -661,7 +687,7 @@ mod tests {
         let encrypted = EncryptedMessage::new(
             MatrixRoom::new("!room").unwrap(),
             MatrixEventId::new("$event").unwrap(),
-            "alice".into(),
+            SenderName::new("alice").unwrap(),
             EncryptedMatrixEvent::new("{}").unwrap(),
         );
         let received = ReceivedMessage::Encrypted(encrypted.clone());
@@ -673,6 +699,14 @@ mod tests {
         assert_eq!(decrypted.matrix_event_id(), received.matrix_event_id());
         assert_eq!(decrypted.sender(), received.sender());
         assert_eq!(decrypted.relay_text(), "* alice waves");
+    }
+
+    #[test]
+    fn sender_name_must_not_be_blank() {
+        let cases = [("alice", true), ("", false), (" \n", false)];
+        for (name, valid) in cases {
+            assert_eq!(SenderName::new(name).is_ok(), valid, "{name:?}");
+        }
     }
 
     #[test]

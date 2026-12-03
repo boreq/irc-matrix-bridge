@@ -12,7 +12,7 @@ use crate::domain::time::DateTime;
 use crate::domain::{
     Channel, Delivery, EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName,
     IrcNetworkName, MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
-    Network, ReceivedMessage,
+    Network, ReceivedMessage, SenderName,
 };
 
 const SCHEMA: &str = "
@@ -140,7 +140,7 @@ impl MessageRepository for SqliteMessageRepository {
                     source_network,
                     source_channel,
                     message.matrix_event_id().map(MatrixEventId::as_str),
-                    message.sender(),
+                    message.sender().as_str(),
                     kind,
                     body,
                     now.unix_millis(),
@@ -227,7 +227,7 @@ impl MessageRepository for SqliteMessageRepository {
                         .as_deref()
                         .map(MatrixEventId::new)
                         .transpose()?,
-                    sender,
+                    SenderName::new(&sender)?,
                     &kind,
                     &body,
                 )?,
@@ -342,7 +342,7 @@ fn content_columns(message: &ReceivedMessage) -> (&'static str, &str) {
 fn message_from_columns(
     source: Channel,
     matrix_event_id: Option<MatrixEventId>,
-    sender: String,
+    sender: SenderName,
     kind: &str,
     body: &str,
 ) -> anyhow::Result<ReceivedMessage> {
@@ -408,7 +408,7 @@ mod tests {
         ReceivedMessage::Readable(Message::new(
             Channel::Matrix(MatrixRoom::new("!room:example.org").unwrap()),
             event_id.map(|id| MatrixEventId::new(id).unwrap()),
-            "alice".into(),
+            SenderName::new("alice").unwrap(),
             MessageKind::Action,
             MessageBody::new("waves").unwrap(),
         ))
@@ -418,7 +418,7 @@ mod tests {
         ReceivedMessage::Encrypted(EncryptedMessage::new(
             MatrixRoom::new("!room:example.org").unwrap(),
             MatrixEventId::new(event_id).unwrap(),
-            "alice".into(),
+            SenderName::new("alice").unwrap(),
             EncryptedMatrixEvent::new(r#"{"type":"m.room.encrypted"}"#).unwrap(),
         ))
     }

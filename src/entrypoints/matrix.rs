@@ -22,7 +22,7 @@ use crate::application::commands::store_received_message::{
 use crate::application::ports::{ConnectionHealth, DeliveryWaker};
 use crate::domain::{
     Channel, EncryptedMatrixEvent, EncryptedMessage, MatrixEventId, MatrixRoom, Message, Network,
-    ReceivedMessage,
+    ReceivedMessage, SenderName,
 };
 use crate::errors::Result;
 
@@ -192,14 +192,14 @@ async fn on_room_message(
         return;
     };
     let sender = sender_name(&room, &event.sender).await;
-    let message = origin(&room, &event.event_id).map(|(source, event_id)| {
-        ReceivedMessage::Readable(Message::new(
+    let message = origin(&room, &event.event_id).and_then(|(source, event_id)| {
+        Ok(ReceivedMessage::Readable(Message::new(
             Channel::Matrix(source),
             Some(event_id),
-            sender,
+            sender?,
             kind,
             body,
-        ))
+        )))
     });
     store(message, &room, handler).await;
 }
@@ -215,18 +215,19 @@ async fn on_encrypted_message(
         Ok(ReceivedMessage::Encrypted(EncryptedMessage::new(
             source,
             event_id,
-            sender,
+            sender?,
             EncryptedMatrixEvent::new(raw.get())?,
         )))
     });
     store(message, &room, handler).await;
 }
 
-async fn sender_name(room: &Room, user_id: &UserId) -> String {
-    match room.get_member_no_sync(user_id).await {
+async fn sender_name(room: &Room, user_id: &UserId) -> Result<SenderName> {
+    let name = match room.get_member_no_sync(user_id).await {
         Ok(Some(member)) => member.name().to_owned(),
         _ => user_id.localpart().to_owned(),
-    }
+    };
+    SenderName::new(&name).or_else(|_| SenderName::new(user_id.as_str()))
 }
 
 fn origin(room: &Room, event_id: &EventId) -> Result<(MatrixRoom, MatrixEventId)> {

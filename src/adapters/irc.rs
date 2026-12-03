@@ -149,7 +149,7 @@ impl fmt::Display for SafeIrcText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{MatrixRoom, MessageBody, MessageKind};
+    use crate::domain::{MatrixRoom, MessageBody, MessageKind, SenderName};
 
     mod privmsg_lines {
         use super::*;
@@ -339,7 +339,7 @@ mod tests {
             Message::new(
                 Channel::Matrix(MatrixRoom::new("!room:example.org").unwrap()),
                 None,
-                sender.to_owned(),
+                SenderName::new(sender).unwrap(),
                 kind,
                 MessageBody::new(body).unwrap(),
             )

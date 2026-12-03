@@ -18,7 +18,7 @@ use crate::application::ports::{ConnectionHealth, DeliveryWaker};
 use crate::config::IrcNetworkConfig;
 use crate::domain::{
     Channel, IrcChannel, IrcChannelName, Message, MessageBody, MessageKind, Network,
-    ReceivedMessage,
+    ReceivedMessage, SenderName,
 };
 
 pub struct IrcEntrypoint {
@@ -148,7 +148,9 @@ impl IrcEntrypoint {
                 }
             }
             Command::PRIVMSG(target, text) if !from_me => {
-                let Some(nick) = from else { return };
+                let Some(Ok(sender)) = from.map(SenderName::new) else {
+                    return;
+                };
                 // Private messages to the bridge target its nick, not a channel.
                 let Ok(channel) = IrcChannelName::new(target) else {
                     return;
@@ -156,7 +158,7 @@ impl IrcEntrypoint {
                 let Some((kind, body)) = parse_privmsg(text) else {
                     return;
                 };
-                self.store(channel, nick, kind, body).await;
+                self.store(channel, sender, kind, body).await;
             }
             _ => {}
         }
@@ -165,14 +167,14 @@ impl IrcEntrypoint {
     async fn store(
         &self,
         channel: IrcChannelName,
-        nick: &str,
+        sender: SenderName,
         kind: MessageKind,
         body: MessageBody,
     ) {
         let message = ReceivedMessage::Readable(Message::new(
             Channel::Irc(IrcChannel::new(self.config.name().clone(), channel.clone())),
             None,
-            nick.to_owned(),
+            sender,
             kind,
             body,
         ));

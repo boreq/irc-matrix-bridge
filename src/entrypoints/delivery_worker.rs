@@ -91,7 +91,7 @@ mod tests {
     use crate::application::ports::{MessageDecryptor, MessageRepository, MessageSender};
     use crate::domain::{
         Channel, EncryptedMessage, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message,
-        MessageBody, MessageId, MessageKind, ReceivedMessage, RetryPolicy,
+        MessageBody, MessageId, MessageKind, ReceivedMessage, RetryPolicy, SenderName,
     };
 
     struct FakeSender {
@@ -150,7 +150,7 @@ mod tests {
             let message = ReceivedMessage::Readable(Message::new(
                 Channel::Matrix(MatrixRoom::new("!room").unwrap()),
                 None,
-                "alice".into(),
+                SenderName::new("alice").unwrap(),
                 MessageKind::Normal,
                 MessageBody::new("hello").unwrap(),
             ));

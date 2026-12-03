@@ -119,7 +119,7 @@ mod tests {
     use crate::application::ports::StoreOutcome;
     use crate::domain::{
         EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName, IrcNetworkName,
-        MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
+        MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind, SenderName,
     };
     use uuid::Uuid;
 
@@ -250,7 +250,7 @@ mod tests {
             ReceivedMessage::Readable(Message::new(
                 Channel::Matrix(MatrixRoom::new("!room").unwrap()),
                 None,
-                "alice".into(),
+                SenderName::new("alice").unwrap(),
                 MessageKind::Normal,
                 MessageBody::new(&format!("message {n}")).unwrap(),
             )),
@@ -266,7 +266,7 @@ mod tests {
             ReceivedMessage::Encrypted(EncryptedMessage::new(
                 MatrixRoom::new("!room").unwrap(),
                 MatrixEventId::new(&format!("${n}")).unwrap(),
-                "alice".into(),
+                SenderName::new("alice").unwrap(),
                 EncryptedMatrixEvent::new("{}").unwrap(),
             )),
             destination(),
