@@ -62,7 +62,6 @@ async fn relay_pending(
                 .await?;
             match outcome {
                 RelayStoredMessageOutcome::Delivered => delivered += 1,
-                RelayStoredMessageOutcome::GaveUp => {}
                 RelayStoredMessageOutcome::NothingPending => break,
                 RelayStoredMessageOutcome::RetryScheduled { at }
                 | RelayStoredMessageOutcome::NotDue { at } => {

@@ -272,19 +272,6 @@ impl MessageRepository for SqliteMessageRepository {
         })
         .await
     }
-
-    async fn mark_failed(&self, id: MessageId, attempts: u32, error: &str) -> anyhow::Result<()> {
-        let error = error.to_owned();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE messages SET status = 'failed', attempts = ?2, last_error = ?3
-                 WHERE id = ?1",
-                params![id.to_string(), attempts, error],
-            )?;
-            Ok(())
-        })
-        .await
-    }
 }
 
 #[async_trait]
@@ -398,8 +385,7 @@ mod tests {
         let repo = SqliteMessageRepository::open(&path).unwrap();
         let retry = MessageId::generate();
         let delivered = MessageId::generate();
-        let failed = MessageId::generate();
-        for (id, received) in [(retry, 2_000), (delivered, 0), (failed, 1_000)] {
+        for (id, received) in [(retry, 2_000), (delivered, 0)] {
             repo.store(id, &message(None), &irc("#a"), at(received))
                 .await
                 .unwrap();
@@ -408,7 +394,6 @@ mod tests {
             .await
             .unwrap();
         repo.mark_delivered(delivered, at(3_000)).await.unwrap();
-        repo.mark_failed(failed, 30, "gave up").await.unwrap();
         repo.store(MessageId::generate(), &message(None), &irc("#b"), at(4_000))
             .await
             .unwrap();
@@ -507,9 +492,9 @@ mod tests {
         let next = repo.next_delivery(&irc("#a")).await.unwrap().unwrap();
         assert_eq!(next.id(), second);
 
-        repo.mark_failed(second, 30, "gone").await.unwrap();
+        repo.mark_delivered(second, at(700)).await.unwrap();
         assert!(repo.next_delivery(&irc("#a")).await.unwrap().is_none());
         assert_eq!(repo.delivery_status(first).as_deref(), Some("delivered"));
-        assert_eq!(repo.delivery_status(second).as_deref(), Some("failed"));
+        assert_eq!(repo.delivery_status(second).as_deref(), Some("delivered"));
     }
 }
