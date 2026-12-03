@@ -33,7 +33,7 @@ All metrics have a `bridge` label using the configured bridge name.
 - `bridge_pending_message_age_seconds`: age since enqueue of the oldest pending
   message for that bridge and `destination` (`irc` or `matrix`). `irc` means
   Matrix → IRC; `matrix` means IRC → Matrix. Includes delayed retries; excludes
-  delivered and permanently failed messages. Zero means no pending messages.
+  delivered messages. Zero means no pending messages.
 
 Connection ages are process-local, increase during outages, and are `+Inf` until
 that connection has first been observed healthy in the current process. Normal

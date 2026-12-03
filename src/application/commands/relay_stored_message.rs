@@ -16,7 +16,6 @@ pub struct RelayStoredMessage {
 pub enum RelayStoredMessageOutcome {
     Delivered,
     RetryScheduled { at: DateTime },
-    GaveUp,
     NotDue { at: DateTime },
     NothingPending,
 }
@@ -78,23 +77,12 @@ impl RelayStoredMessageHandler {
         };
 
         let attempts = delivery.attempts() + 1;
-        match self.retry.delay_after(attempts) {
-            Some(delay) => {
-                tracing::warn!(%destination, attempts, %error, "delivery failed, will retry");
-                let at = now + delay;
-                self.repository
-                    .schedule_retry(delivery.id(), attempts, at, &error)
-                    .await?;
-                Ok(RelayStoredMessageOutcome::RetryScheduled { at })
-            }
-            None => {
-                tracing::error!(%destination, attempts, %error, "delivery failed, giving up");
-                self.repository
-                    .mark_failed(delivery.id(), attempts, &error)
-                    .await?;
-                Ok(RelayStoredMessageOutcome::GaveUp)
-            }
-        }
+        tracing::warn!(%destination, attempts, %error, "delivery failed, will retry");
+        let at = now + self.retry.delay_after(attempts);
+        self.repository
+            .schedule_retry(delivery.id(), attempts, at, &error)
+            .await?;
+        Ok(RelayStoredMessageOutcome::RetryScheduled { at })
     }
 }
 
@@ -116,7 +104,6 @@ mod tests {
     struct FakeRepository {
         pending: Mutex<Vec<Delivery>>,
         delivered: Mutex<Vec<MessageId>>,
-        failed: Mutex<Vec<MessageId>>,
     }
 
     #[async_trait]
@@ -169,12 +156,6 @@ mod tests {
                     );
                 }
             }
-            Ok(())
-        }
-
-        async fn mark_failed(&self, id: MessageId, _: u32, _: &str) -> anyhow::Result<()> {
-            self.pending.lock().unwrap().retain(|d| d.id() != id);
-            self.failed.lock().unwrap().push(id);
             Ok(())
         }
     }
@@ -308,24 +289,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gives_up_after_max_attempts() {
+    async fn never_gives_up_on_a_failing_message() {
         let repository = Arc::new(FakeRepository::default());
-        *repository.pending.lock().unwrap() = vec![delivery(1, 2)];
+        *repository.pending.lock().unwrap() = vec![delivery(1, 1_000)];
         let sender = Arc::new(FakeSender {
             broken: true,
             ..FakeSender::default()
         });
-        let retry = RetryPolicy::new(3, Duration::from_secs(1), Duration::from_secs(600));
-        let handler = handler(repository.clone(), sender, retry);
+        let handler = handler(repository.clone(), sender, RetryPolicy::default());
 
         assert_eq!(
             handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::GaveUp
+            RelayStoredMessageOutcome::RetryScheduled {
+                at: DateTime::from_unix_millis(601_000).unwrap()
+            }
         );
-        assert_eq!(*repository.failed.lock().unwrap(), vec![id(1)]);
-        assert_eq!(
-            handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::NothingPending
-        );
+        let pending = repository.pending.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].id(), pending[0].attempts()), (id(1), 1_001));
     }
 }

@@ -193,7 +193,6 @@ impl fmt::Display for MessageId {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
-    max_attempts: u32,
     base_delay: Duration,
     max_delay: Duration,
 }
@@ -201,7 +200,6 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_attempts: 30,
             base_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(10 * 60),
         }
@@ -209,20 +207,16 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    pub fn new(max_attempts: u32, base_delay: Duration, max_delay: Duration) -> Self {
+    pub fn new(base_delay: Duration, max_delay: Duration) -> Self {
         Self {
-            max_attempts,
             base_delay,
             max_delay,
         }
     }
 
-    pub fn delay_after(&self, failed_attempts: u32) -> Option<Duration> {
-        if failed_attempts >= self.max_attempts {
-            return None;
-        }
+    pub fn delay_after(&self, failed_attempts: u32) -> Duration {
         let exp = failed_attempts.saturating_sub(1).min(30);
-        Some(self.base_delay.saturating_mul(1 << exp).min(self.max_delay))
+        self.base_delay.saturating_mul(1 << exp).min(self.max_delay)
     }
 }
 
@@ -537,13 +531,24 @@ mod tests {
     }
 
     #[test]
-    fn backs_off_exponentially_and_gives_up() {
-        let policy = RetryPolicy::new(5, Duration::from_millis(100), Duration::from_millis(500));
-        assert_eq!(policy.delay_after(1), Some(Duration::from_millis(100)));
-        assert_eq!(policy.delay_after(2), Some(Duration::from_millis(200)));
-        assert_eq!(policy.delay_after(3), Some(Duration::from_millis(400)));
-        assert_eq!(policy.delay_after(4), Some(Duration::from_millis(500)));
-        assert_eq!(policy.delay_after(5), None);
+    fn backs_off_exponentially_up_to_the_max_delay_forever() {
+        let policy = RetryPolicy::new(Duration::from_millis(100), Duration::from_millis(500));
+        let cases = [
+            (1, 100),
+            (2, 200),
+            (3, 400),
+            (4, 500),
+            (5, 500),
+            (1_000, 500),
+            (u32::MAX, 500),
+        ];
+        for (failed_attempts, millis) in cases {
+            assert_eq!(
+                policy.delay_after(failed_attempts),
+                Duration::from_millis(millis),
+                "{failed_attempts}"
+            );
+        }
     }
 
     #[test]

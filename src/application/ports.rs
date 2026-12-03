@@ -34,8 +34,6 @@ pub trait MessageRepository: Send + Sync {
         next_attempt_at: DateTime,
         error: &str,
     ) -> anyhow::Result<()>;
-
-    async fn mark_failed(&self, id: MessageId, attempts: u32, error: &str) -> anyhow::Result<()>;
 }
 
 #[async_trait]
