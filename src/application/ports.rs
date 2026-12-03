@@ -34,13 +34,17 @@ pub trait MessageRepository: Send + Sync {
         next_attempt_at: DateTime,
         error: &str,
     ) -> anyhow::Result<()>;
-
-    async fn mark_failed(&self, id: MessageId, attempts: u32, error: &str) -> anyhow::Result<()>;
 }
 
 #[async_trait]
 pub trait MessageSender: Send + Sync {
-    async fn send(&self, delivery: &Delivery) -> anyhow::Result<()>;
+    async fn send(&self, delivery: &Delivery) -> Result<SendOutcome>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    Sent,
+    Unavailable,
 }
 
 pub trait DeliveryWaker: Send + Sync {

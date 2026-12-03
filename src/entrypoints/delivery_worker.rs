@@ -62,8 +62,8 @@ async fn relay_pending(
                 .await?;
             match outcome {
                 RelayStoredMessageOutcome::Delivered => delivered += 1,
-                RelayStoredMessageOutcome::GaveUp => {}
-                RelayStoredMessageOutcome::NothingPending => break,
+                RelayStoredMessageOutcome::NothingPending
+                | RelayStoredMessageOutcome::Unavailable => break,
                 RelayStoredMessageOutcome::RetryScheduled { at }
                 | RelayStoredMessageOutcome::NotDue { at } => {
                     next_attempt_at = Some(next_attempt_at.map_or(at, |current| current.min(at)));
@@ -88,7 +88,7 @@ mod tests {
 
     use super::*;
     use crate::adapters::sqlite::SqliteMessageRepository;
-    use crate::application::ports::{MessageRepository, MessageSender};
+    use crate::application::ports::{MessageRepository, MessageSender, SendOutcome};
     use crate::domain::{
         Channel, Delivery, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message,
         MessageBody, MessageId, MessageKind, RetryPolicy,
@@ -101,15 +101,15 @@ mod tests {
 
     #[async_trait]
     impl MessageSender for FakeSender {
-        async fn send(&self, delivery: &Delivery) -> anyhow::Result<()> {
+        async fn send(&self, delivery: &Delivery) -> crate::errors::Result<SendOutcome> {
             if delivery.destination() == &self.broken {
-                anyhow::bail!("broken");
+                return Err(crate::errors::Error::Unknown(anyhow::anyhow!("broken")));
             }
             self.sent
                 .lock()
                 .unwrap()
                 .push(delivery.destination().clone());
-            Ok(())
+            Ok(SendOutcome::Sent)
         }
     }
 

@@ -10,9 +10,10 @@ use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::utils::UrlOrQuery;
 use matrix_sdk::{Client, RoomState};
 
-use crate::application::ports::MessageSender;
+use crate::application::ports::{MessageSender, SendOutcome};
 use crate::config::MatrixConfig;
 use crate::domain::{Channel, Delivery};
+use crate::errors::{Error, Result};
 
 pub struct MatrixConnection {
     pub client: Client,
@@ -122,16 +123,19 @@ impl MatrixMessageSender {
 
 #[async_trait]
 impl MessageSender for MatrixMessageSender {
-    async fn send(&self, delivery: &Delivery) -> anyhow::Result<()> {
+    async fn send(&self, delivery: &Delivery) -> Result<SendOutcome> {
         let Channel::Matrix(room) = delivery.destination() else {
-            bail!("{} is not a matrix room", delivery.destination());
+            return Err(Error::Unknown(anyhow::anyhow!(
+                "{} is not a matrix room",
+                delivery.destination()
+            )));
         };
-        let room_id = RoomId::parse(room.id())?;
+        let room_id = RoomId::parse(room.id()).map_err(anyhow::Error::from)?;
         let Some(room) = self.client.get_room(&room_id) else {
-            bail!("unknown room {room_id}");
+            return Ok(SendOutcome::Unavailable);
         };
         if room.state() != RoomState::Joined {
-            bail!("not joined to {room_id}");
+            return Ok(SendOutcome::Unavailable);
         }
 
         let txn_id = OwnedTransactionId::from(format!("irc-bridge-{}", delivery.id()));
@@ -139,7 +143,8 @@ impl MessageSender for MatrixMessageSender {
             delivery.message().relay_text(),
         ))
         .with_transaction_id(txn_id)
-        .await?;
-        Ok(())
+        .await
+        .map_err(anyhow::Error::from)?;
+        Ok(SendOutcome::Sent)
     }
 }

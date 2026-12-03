@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 
-use crate::application::ports::{Clock, MessageRepository, MessageSender};
+use crate::application::ports::{Clock, MessageRepository, MessageSender, SendOutcome};
 use crate::domain::time::DateTime;
 use crate::domain::{Channel, Network, RetryPolicy};
+use crate::errors::Error;
 
 pub struct RelayStoredMessage {
     pub destination: Channel,
@@ -16,7 +17,7 @@ pub struct RelayStoredMessage {
 pub enum RelayStoredMessageOutcome {
     Delivered,
     RetryScheduled { at: DateTime },
-    GaveUp,
+    Unavailable,
     NotDue { at: DateTime },
     NothingPending,
 }
@@ -68,33 +69,23 @@ impl RelayStoredMessageHandler {
 
         let sent = tokio::time::timeout(self.send_timeout, sender.send(&delivery))
             .await
-            .unwrap_or_else(|_| Err(anyhow!("timed out")));
+            .unwrap_or_else(|_| Err(Error::Unknown(anyhow!("timed out"))));
         let error = match sent {
-            Ok(()) => {
+            Ok(SendOutcome::Sent) => {
                 self.repository.mark_delivered(delivery.id(), now).await?;
                 return Ok(RelayStoredMessageOutcome::Delivered);
             }
+            Ok(SendOutcome::Unavailable) => return Ok(RelayStoredMessageOutcome::Unavailable),
             Err(error) => format!("{error:#}"),
         };
 
         let attempts = delivery.attempts() + 1;
-        match self.retry.delay_after(attempts) {
-            Some(delay) => {
-                tracing::warn!(%destination, attempts, %error, "delivery failed, will retry");
-                let at = now + delay;
-                self.repository
-                    .schedule_retry(delivery.id(), attempts, at, &error)
-                    .await?;
-                Ok(RelayStoredMessageOutcome::RetryScheduled { at })
-            }
-            None => {
-                tracing::error!(%destination, attempts, %error, "delivery failed, giving up");
-                self.repository
-                    .mark_failed(delivery.id(), attempts, &error)
-                    .await?;
-                Ok(RelayStoredMessageOutcome::GaveUp)
-            }
-        }
+        let at = now + self.retry.delay_after(attempts);
+        tracing::warn!(%destination, attempts, %error, "delivery failed, will retry");
+        self.repository
+            .schedule_retry(delivery.id(), attempts, at, &error)
+            .await?;
+        Ok(RelayStoredMessageOutcome::RetryScheduled { at })
     }
 }
 
@@ -116,7 +107,6 @@ mod tests {
     struct FakeRepository {
         pending: Mutex<Vec<Delivery>>,
         delivered: Mutex<Vec<MessageId>>,
-        failed: Mutex<Vec<MessageId>>,
     }
 
     #[async_trait]
@@ -171,28 +161,26 @@ mod tests {
             }
             Ok(())
         }
-
-        async fn mark_failed(&self, id: MessageId, _: u32, _: &str) -> anyhow::Result<()> {
-            self.pending.lock().unwrap().retain(|d| d.id() != id);
-            self.failed.lock().unwrap().push(id);
-            Ok(())
-        }
     }
 
     #[derive(Default)]
     struct FakeSender {
         broken: bool,
+        unavailable: bool,
         sent: Mutex<Vec<MessageId>>,
     }
 
     #[async_trait]
     impl MessageSender for FakeSender {
-        async fn send(&self, delivery: &Delivery) -> anyhow::Result<()> {
+        async fn send(&self, delivery: &Delivery) -> crate::errors::Result<SendOutcome> {
+            if self.unavailable {
+                return Ok(SendOutcome::Unavailable);
+            }
             if self.broken {
-                anyhow::bail!("broken");
+                return Err(Error::Unknown(anyhow!("broken")));
             }
             self.sent.lock().unwrap().push(delivery.id());
-            Ok(())
+            Ok(SendOutcome::Sent)
         }
     }
 
@@ -276,6 +264,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_messages_pending_while_the_destination_is_unavailable() {
+        let repository = Arc::new(FakeRepository::default());
+        *repository.pending.lock().unwrap() = vec![delivery(1, 0), delivery(2, 0)];
+        let retry = RetryPolicy::new(Duration::from_secs(1), Duration::from_secs(1));
+        let offline = handler(
+            repository.clone(),
+            Arc::new(FakeSender {
+                unavailable: true,
+                ..FakeSender::default()
+            }),
+            retry,
+        );
+
+        for _ in 0..3 {
+            assert_eq!(
+                offline.handle(command()).await.unwrap(),
+                RelayStoredMessageOutcome::Unavailable
+            );
+        }
+        assert_eq!(repository.pending.lock().unwrap()[0].attempts(), 0);
+
+        let sender = Arc::new(FakeSender::default());
+        let online = handler(repository.clone(), sender.clone(), retry);
+        for _ in 0..2 {
+            assert_eq!(
+                online.handle(command()).await.unwrap(),
+                RelayStoredMessageOutcome::Delivered
+            );
+        }
+        assert_eq!(*sender.sent.lock().unwrap(), vec![id(1), id(2)]);
+    }
+
+    #[tokio::test]
     async fn failed_message_holds_back_later_ones_until_retry_is_due() {
         let repository = Arc::new(FakeRepository::default());
         *repository.pending.lock().unwrap() = vec![delivery(1, 0), delivery(2, 0)];
@@ -308,24 +329,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gives_up_after_max_attempts() {
+    async fn never_gives_up_on_a_failing_message() {
         let repository = Arc::new(FakeRepository::default());
-        *repository.pending.lock().unwrap() = vec![delivery(1, 2)];
+        *repository.pending.lock().unwrap() = vec![delivery(1, 1_000)];
         let sender = Arc::new(FakeSender {
             broken: true,
             ..FakeSender::default()
         });
-        let retry = RetryPolicy::new(3, Duration::from_secs(1), Duration::from_secs(600));
-        let handler = handler(repository.clone(), sender, retry);
+        let handler = handler(repository.clone(), sender, RetryPolicy::default());
 
         assert_eq!(
             handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::GaveUp
+            RelayStoredMessageOutcome::RetryScheduled {
+                at: DateTime::from_unix_millis(601_000).unwrap()
+            }
         );
-        assert_eq!(*repository.failed.lock().unwrap(), vec![id(1)]);
-        assert_eq!(
-            handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::NothingPending
-        );
+        let pending = repository.pending.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].id(), pending[0].attempts()), (id(1), 1_001));
     }
 }

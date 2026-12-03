@@ -2,11 +2,11 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Mutex;
 
-use anyhow::{anyhow, bail};
+use anyhow::anyhow;
 use async_trait::async_trait;
 use irc::client::Sender;
 
-use crate::application::ports::MessageSender;
+use crate::application::ports::{MessageSender, SendOutcome};
 use crate::domain::{Channel, Delivery, IrcChannelName, Message};
 use crate::errors::{Error, Result};
 
@@ -46,24 +46,32 @@ impl IrcMessageSender {
 
 #[async_trait]
 impl MessageSender for IrcMessageSender {
-    async fn send(&self, delivery: &Delivery) -> anyhow::Result<()> {
+    async fn send(&self, delivery: &Delivery) -> Result<SendOutcome> {
         let Channel::Irc(destination) = delivery.destination() else {
-            bail!("{} is not an irc channel", delivery.destination());
+            return Err(Error::Unknown(anyhow!(
+                "{} is not an irc channel",
+                delivery.destination()
+            )));
         };
         let channel = destination.name();
         let connection = self.connection.lock().unwrap();
-        let sender = connection
-            .sender
-            .as_ref()
-            .ok_or_else(|| anyhow!("not connected"))?;
+        let Some(sender) = connection.sender.as_ref() else {
+            return Ok(SendOutcome::Unavailable);
+        };
         if !connection.joined.contains(channel) {
-            bail!("not joined to {channel}");
+            return Ok(SendOutcome::Unavailable);
         }
 
         for line in PrivmsgLines::new(delivery.message())?.lines() {
-            sender.send_privmsg(channel, line)?;
+            match sender.send_privmsg(channel, line) {
+                Ok(()) => {}
+                Err(irc::error::Error::AsyncChannelClosed) => {
+                    return Ok(SendOutcome::Unavailable);
+                }
+                Err(error) => return Err(Error::Unknown(error.into())),
+            }
         }
-        Ok(())
+        Ok(SendOutcome::Sent)
     }
 }
 
