@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use crate::domain::metrics::PendingDestination;
 use crate::domain::time::DateTime;
 use crate::domain::{
-    Channel, Delivery, EncryptedMessage, Message, MessageId, Network, ReceivedMessage,
+    Channel, Delivery, EncryptedMessage, MatrixRoom, Message, MessageId, Network,
+    PendingDecryption, ReceivedMessage,
 };
 use crate::errors::Result;
 
@@ -37,7 +38,12 @@ pub trait MessageRepository: Send + Sync {
         error: &str,
     ) -> anyhow::Result<()>;
 
-    async fn retry_now(&self, destination: &Channel, now: DateTime) -> anyhow::Result<()>;
+    async fn pending_decryptions(
+        &self,
+        room: &MatrixRoom,
+    ) -> anyhow::Result<Vec<PendingDecryption>>;
+
+    async fn store_decrypted(&self, id: MessageId, message: &Message) -> anyhow::Result<()>;
 }
 
 #[async_trait]

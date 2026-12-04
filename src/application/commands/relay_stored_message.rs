@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 
-use crate::application::ports::{Clock, MessageDecryptor, MessageRepository, MessageSender};
+use crate::application::ports::{Clock, MessageRepository, MessageSender};
 use crate::domain::time::DateTime;
-use crate::domain::{Channel, Delivery, Network, ReceivedMessage, RetryPolicy};
+use crate::domain::{Channel, Network, ReceivedMessage, RetryPolicy};
 
 pub struct RelayStoredMessage {
     pub destination: Channel,
@@ -15,16 +15,15 @@ pub struct RelayStoredMessage {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RelayStoredMessageOutcome {
     Delivered,
-    Skipped,
     RetryScheduled { at: DateTime },
     NotDue { at: DateTime },
+    WaitingForDecryption,
     NothingPending,
 }
 
 pub struct RelayStoredMessageHandler {
     repository: Arc<dyn MessageRepository>,
     senders: HashMap<Network, Arc<dyn MessageSender>>,
-    decryptor: Arc<dyn MessageDecryptor>,
     clock: Arc<dyn Clock>,
     retry: RetryPolicy,
     send_timeout: Duration,
@@ -34,14 +33,12 @@ impl RelayStoredMessageHandler {
     pub fn new(
         repository: Arc<dyn MessageRepository>,
         senders: HashMap<Network, Arc<dyn MessageSender>>,
-        decryptor: Arc<dyn MessageDecryptor>,
         clock: Arc<dyn Clock>,
         retry: RetryPolicy,
     ) -> Self {
         Self {
             repository,
             senders,
-            decryptor,
             clock,
             retry,
             send_timeout: Duration::from_secs(30),
@@ -62,6 +59,9 @@ impl RelayStoredMessageHandler {
         let Some(delivery) = self.repository.next_delivery(&destination).await? else {
             return Ok(RelayStoredMessageOutcome::NothingPending);
         };
+        let ReceivedMessage::Readable(message) = delivery.message() else {
+            return Ok(RelayStoredMessageOutcome::WaitingForDecryption);
+        };
         let now = self.clock.now();
         if delivery.next_attempt_at() > now {
             return Ok(RelayStoredMessageOutcome::NotDue {
@@ -69,14 +69,16 @@ impl RelayStoredMessageHandler {
             });
         }
 
-        let relayed =
-            tokio::time::timeout(self.send_timeout, self.relay(&delivery, sender.as_ref()))
-                .await
-                .unwrap_or_else(|_| Err(anyhow!("timed out")));
-        let error = match relayed {
-            Ok(outcome) => {
+        let sent = tokio::time::timeout(
+            self.send_timeout,
+            sender.send(delivery.id(), message, &destination),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("timed out")));
+        let error = match sent {
+            Ok(()) => {
                 self.repository.mark_delivered(delivery.id(), now).await?;
-                return Ok(outcome);
+                return Ok(RelayStoredMessageOutcome::Delivered);
             }
             Err(error) => format!("{error:#}"),
         };
@@ -89,24 +91,6 @@ impl RelayStoredMessageHandler {
             .await?;
         Ok(RelayStoredMessageOutcome::RetryScheduled { at })
     }
-
-    async fn relay(
-        &self,
-        delivery: &Delivery,
-        sender: &dyn MessageSender,
-    ) -> anyhow::Result<RelayStoredMessageOutcome> {
-        let message = match delivery.message() {
-            ReceivedMessage::Readable(message) => message.clone(),
-            ReceivedMessage::Encrypted(message) => match self.decryptor.decrypt(message).await? {
-                Some(message) => message,
-                None => return Ok(RelayStoredMessageOutcome::Skipped),
-            },
-        };
-        sender
-            .send(delivery.id(), &message, delivery.destination())
-            .await?;
-        Ok(RelayStoredMessageOutcome::Delivered)
-    }
 }
 
 #[cfg(test)]
@@ -118,8 +102,9 @@ mod tests {
     use super::*;
     use crate::application::ports::StoreOutcome;
     use crate::domain::{
-        EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName, IrcNetworkName,
-        MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind, SenderName,
+        Delivery, EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName,
+        IrcNetworkName, MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
+        PendingDecryption, SenderName,
     };
     use uuid::Uuid;
 
@@ -182,7 +167,14 @@ mod tests {
             Ok(())
         }
 
-        async fn retry_now(&self, _: &Channel, _: DateTime) -> anyhow::Result<()> {
+        async fn pending_decryptions(
+            &self,
+            _: &MatrixRoom,
+        ) -> anyhow::Result<Vec<PendingDecryption>> {
+            unimplemented!()
+        }
+
+        async fn store_decrypted(&self, _: MessageId, _: &Message) -> anyhow::Result<()> {
             unimplemented!()
         }
     }
@@ -201,25 +193,6 @@ mod tests {
             }
             self.sent.lock().unwrap().push(message.relay_text());
             Ok(())
-        }
-    }
-
-    enum FakeDecryptor {
-        MissingKey,
-        NotAMessage,
-        Decrypts,
-    }
-
-    #[async_trait]
-    impl MessageDecryptor for FakeDecryptor {
-        async fn decrypt(&self, message: &EncryptedMessage) -> anyhow::Result<Option<Message>> {
-            match self {
-                Self::MissingKey => anyhow::bail!("missing room key"),
-                Self::NotAMessage => Ok(None),
-                Self::Decrypts => Ok(Some(
-                    message.decrypted(MessageKind::Normal, MessageBody::new("secret").unwrap()),
-                )),
-            }
         }
     }
 
@@ -278,12 +251,10 @@ mod tests {
     fn handler(
         repository: Arc<FakeRepository>,
         sender: Arc<FakeSender>,
-        decryptor: FakeDecryptor,
     ) -> RelayStoredMessageHandler {
         RelayStoredMessageHandler::new(
             repository,
             HashMap::from([(destination().network(), sender as Arc<dyn MessageSender>)]),
-            Arc::new(decryptor),
             Arc::new(FixedClock {
                 now: DateTime::from_unix_millis(1_000).unwrap(),
             }),
@@ -302,11 +273,7 @@ mod tests {
         let repository = Arc::new(FakeRepository::default());
         *repository.pending.lock().unwrap() = vec![delivery(1, 0), delivery(2, 0)];
         let sender = Arc::new(FakeSender::default());
-        let handler = handler(
-            repository.clone(),
-            sender.clone(),
-            FakeDecryptor::MissingKey,
-        );
+        let handler = handler(repository.clone(), sender.clone());
 
         for _ in 0..2 {
             assert_eq!(
@@ -333,11 +300,7 @@ mod tests {
             broken: true,
             ..FakeSender::default()
         });
-        let handler = handler(
-            repository.clone(),
-            sender.clone(),
-            FakeDecryptor::MissingKey,
-        );
+        let handler = handler(repository.clone(), sender.clone());
 
         assert_eq!(
             handler.handle(command()).await.unwrap(),
@@ -369,7 +332,7 @@ mod tests {
             broken: true,
             ..FakeSender::default()
         });
-        let handler = handler(repository.clone(), sender, FakeDecryptor::MissingKey);
+        let handler = handler(repository.clone(), sender);
 
         assert_eq!(
             handler.handle(command()).await.unwrap(),
@@ -383,69 +346,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decrypts_encrypted_messages_before_relaying_them() {
-        let repository = Arc::new(FakeRepository::default());
-        *repository.pending.lock().unwrap() = vec![encrypted(1)];
-        let sender = Arc::new(FakeSender::default());
-        let handler = handler(repository.clone(), sender.clone(), FakeDecryptor::Decrypts);
-
-        assert_eq!(
-            handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::Delivered
-        );
-        assert_eq!(*sender.sent.lock().unwrap(), vec!["<alice> secret"]);
-        assert_eq!(*repository.delivered.lock().unwrap(), vec![id(1)]);
-    }
-
-    #[tokio::test]
-    async fn message_without_its_room_key_holds_back_later_ones() {
+    async fn encrypted_message_holds_back_later_ones_until_decrypted() {
         let repository = Arc::new(FakeRepository::default());
         *repository.pending.lock().unwrap() = vec![encrypted(1), delivery(2, 0)];
         let sender = Arc::new(FakeSender::default());
-        let handler = handler(
-            repository.clone(),
-            sender.clone(),
-            FakeDecryptor::MissingKey,
-        );
+        let handler = handler(repository.clone(), sender.clone());
 
-        assert_eq!(
-            handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::RetryScheduled {
-                at: DateTime::from_unix_millis(2_000).unwrap()
-            }
-        );
-        assert_eq!(
-            handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::NotDue {
-                at: DateTime::from_unix_millis(2_000).unwrap()
-            }
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                handler.handle(command()).await.unwrap(),
+                RelayStoredMessageOutcome::WaitingForDecryption
+            );
+        }
         assert!(sender.sent.lock().unwrap().is_empty());
         let pending = repository.pending.lock().unwrap();
-        assert_eq!((pending[0].id(), pending[0].attempts()), (id(1), 1));
+        assert_eq!((pending[0].id(), pending[0].attempts()), (id(1), 0));
         assert_eq!(pending[1].attempts(), 0);
-    }
-
-    #[tokio::test]
-    async fn skips_decrypted_events_that_are_not_messages() {
-        let repository = Arc::new(FakeRepository::default());
-        *repository.pending.lock().unwrap() = vec![encrypted(1), delivery(2, 0)];
-        let sender = Arc::new(FakeSender::default());
-        let handler = handler(
-            repository.clone(),
-            sender.clone(),
-            FakeDecryptor::NotAMessage,
-        );
-
-        assert_eq!(
-            handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::Skipped
-        );
-        assert_eq!(
-            handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::Delivered
-        );
-        assert_eq!(*sender.sent.lock().unwrap(), vec!["<alice> message 2"]);
-        assert_eq!(*repository.delivered.lock().unwrap(), vec![id(1), id(2)]);
     }
 }

@@ -62,8 +62,8 @@ async fn relay_pending(
                 .await?;
             match outcome {
                 RelayStoredMessageOutcome::Delivered => delivered += 1,
-                RelayStoredMessageOutcome::Skipped => {}
-                RelayStoredMessageOutcome::NothingPending => break,
+                RelayStoredMessageOutcome::WaitingForDecryption
+                | RelayStoredMessageOutcome::NothingPending => break,
                 RelayStoredMessageOutcome::RetryScheduled { at }
                 | RelayStoredMessageOutcome::NotDue { at } => {
                     next_attempt_at = Some(next_attempt_at.map_or(at, |current| current.min(at)));
@@ -88,10 +88,10 @@ mod tests {
 
     use super::*;
     use crate::adapters::sqlite::SqliteMessageRepository;
-    use crate::application::ports::{MessageDecryptor, MessageRepository, MessageSender};
+    use crate::application::ports::{MessageRepository, MessageSender};
     use crate::domain::{
-        Channel, EncryptedMessage, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message,
-        MessageBody, MessageId, MessageKind, ReceivedMessage, RetryPolicy, SenderName,
+        Channel, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message, MessageBody,
+        MessageId, MessageKind, ReceivedMessage, RetryPolicy, SenderName,
     };
 
     struct FakeSender {
@@ -112,15 +112,6 @@ mod tests {
             }
             self.sent.lock().unwrap().push(destination.clone());
             Ok(())
-        }
-    }
-
-    struct NoDecryptor;
-
-    #[async_trait]
-    impl MessageDecryptor for NoDecryptor {
-        async fn decrypt(&self, _: &EncryptedMessage) -> anyhow::Result<Option<Message>> {
-            unimplemented!()
         }
     }
 
@@ -174,7 +165,6 @@ mod tests {
         let relay_stored_message = RelayStoredMessageHandler::new(
             repository,
             HashMap::from([(network.clone(), sender.clone() as Arc<dyn MessageSender>)]),
-            Arc::new(NoDecryptor),
             Arc::new(FixedClock {
                 now: DateTime::from_unix_millis(1_000).unwrap(),
             }),

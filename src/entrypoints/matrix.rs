@@ -13,8 +13,8 @@ use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Client, LoopCtrl, Room, RoomState};
 
 use crate::adapters::matrix::message_content;
-use crate::application::commands::retry_pending_messages::{
-    RetryPendingMessages, RetryPendingMessagesHandler,
+use crate::application::commands::decrypt_stored_messages::{
+    DecryptStoredMessages, DecryptStoredMessagesHandler,
 };
 use crate::application::commands::store_received_message::{
     StoreReceivedMessage, StoreReceivedMessageHandler,
@@ -26,12 +26,14 @@ use crate::domain::{
 };
 use crate::errors::Result;
 
+const DECRYPTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
 pub struct MatrixEntrypoint {
     pub client: Client,
     pub rooms: Vec<OwnedRoomId>,
     pub skip_backlog: bool,
     pub store_received_message: Arc<StoreReceivedMessageHandler>,
-    pub retry_pending_messages: Arc<RetryPendingMessagesHandler>,
+    pub decrypt_stored_messages: Arc<DecryptStoredMessagesHandler>,
     pub waker: Arc<dyn DeliveryWaker>,
     pub health: Arc<dyn ConnectionHealth>,
 }
@@ -47,7 +49,42 @@ impl MatrixEntrypoint {
 
         self.join_rooms().await;
         self.register_handlers();
-        tokio::join!(self.retry_when_room_keys_arrive(), self.sync());
+        tokio::join!(self.decrypt_stored_messages(), self.sync());
+    }
+
+    async fn decrypt_stored_messages(&self) {
+        let Some(room_keys) = self.client.encryption().room_keys_received_stream().await else {
+            tracing::error!("no room key stream, stored encrypted messages will not be decrypted");
+            return;
+        };
+        let mut room_keys = pin!(room_keys);
+        let mut sweep = tokio::time::interval(DECRYPTION_SWEEP_INTERVAL);
+        loop {
+            let rooms: HashSet<OwnedRoomId> = tokio::select! {
+                Some(keys) = room_keys.next() => match keys {
+                    Ok(keys) => keys.into_iter().map(|key| key.room_id).collect(),
+                    Err(_) => self.rooms.iter().cloned().collect(),
+                },
+                _ = sweep.tick() => self.rooms.iter().cloned().collect(),
+            };
+            for room in rooms {
+                self.decrypt_stored_messages_from(&room).await;
+            }
+        }
+    }
+
+    async fn decrypt_stored_messages_from(&self, room_id: &RoomId) {
+        let room = match MatrixRoom::new(room_id.as_str()) {
+            Ok(room) => room,
+            Err(error) => {
+                tracing::error!(%room_id, "{error:#}");
+                return;
+            }
+        };
+        let command = DecryptStoredMessages { room };
+        if let Err(error) = self.decrypt_stored_messages.handle(command).await {
+            tracing::error!(%room_id, "decrypting stored messages failed: {error:#}");
+        }
     }
 
     async fn sync(&self) {
@@ -63,39 +100,6 @@ impl MatrixEntrypoint {
                 tracing::warn!("matrix sync stopped: {error}, restarting");
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    }
-
-    async fn retry_when_room_keys_arrive(&self) {
-        let Some(room_keys) = self.client.encryption().room_keys_received_stream().await else {
-            tracing::warn!("no room key stream, undecryptable messages wait for their next retry");
-            return;
-        };
-        let mut room_keys = pin!(room_keys);
-        while let Some(keys) = room_keys.next().await {
-            let rooms: HashSet<OwnedRoomId> = match keys {
-                Ok(keys) => keys.into_iter().map(|key| key.room_id).collect(),
-                Err(_) => self.rooms.iter().cloned().collect(),
-            };
-            for room in rooms {
-                self.retry_pending_messages(&room).await;
-            }
-        }
-    }
-
-    async fn retry_pending_messages(&self, room_id: &RoomId) {
-        let room = match MatrixRoom::new(room_id.as_str()) {
-            Ok(room) => room,
-            Err(error) => {
-                tracing::error!(%room_id, "{error:#}");
-                return;
-            }
-        };
-        let command = RetryPendingMessages {
-            source: Channel::Matrix(room),
-        };
-        if let Err(error) = self.retry_pending_messages.handle(command).await {
-            tracing::error!(%room_id, "retrying pending messages failed: {error:#}");
         }
     }
 

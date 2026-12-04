@@ -12,7 +12,7 @@ use crate::domain::time::DateTime;
 use crate::domain::{
     Channel, Delivery, EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName,
     IrcNetworkName, MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
-    Network, ReceivedMessage, SenderName,
+    Network, PendingDecryption, ReceivedMessage, SenderName,
 };
 
 const SCHEMA: &str = "
@@ -275,14 +275,60 @@ impl MessageRepository for SqliteMessageRepository {
         .await
     }
 
-    async fn retry_now(&self, destination: &Channel, now: DateTime) -> anyhow::Result<()> {
-        let (network, channel) = channel_columns(destination);
+    async fn pending_decryptions(
+        &self,
+        room: &MatrixRoom,
+    ) -> anyhow::Result<Vec<PendingDecryption>> {
+        let room = room.clone();
+        let (network, channel) = channel_columns(&Channel::Matrix(room.clone()));
         self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, external_id, sender, body, destination_network, destination_channel
+                 FROM messages
+                 WHERE source_network = ?1 AND source_channel = ?2
+                   AND kind = 'encrypted' AND status = 'pending'
+                 ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map(params![network, channel], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(
+                    |(id, event_id, sender, body, destination_network, destination_channel)| {
+                        let event_id = event_id.context("encrypted message without an event id")?;
+                        Ok(PendingDecryption::new(
+                            id_from_column(&id)?,
+                            EncryptedMessage::new(
+                                room.clone(),
+                                MatrixEventId::new(&event_id)?,
+                                SenderName::new(&sender)?,
+                                EncryptedMatrixEvent::new(&body)?,
+                            ),
+                            channel_from_columns(&destination_network, destination_channel)?,
+                        ))
+                    },
+                )
+                .collect()
+        })
+        .await
+    }
+
+    async fn store_decrypted(&self, id: MessageId, message: &Message) -> anyhow::Result<()> {
+        let message = ReceivedMessage::Readable(message.clone());
+        self.with_conn(move |conn| {
+            let (kind, body) = content_columns(&message);
             conn.execute(
-                "UPDATE messages SET next_attempt_at = ?3
-                 WHERE destination_network = ?1 AND destination_channel = ?2
-                   AND status = 'pending' AND next_attempt_at > ?3",
-                params![network, channel, now.unix_millis()],
+                "UPDATE messages SET kind = ?2, body = ?3 WHERE id = ?1 AND kind = 'encrypted'",
+                params![id.to_string(), kind, body],
             )?;
             Ok(())
         })
@@ -588,29 +634,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_now_brings_forward_only_the_destinations_retries() {
+    async fn lists_only_the_rooms_pending_encrypted_messages_in_order() {
         let repo = SqliteMessageRepository::in_memory().unwrap();
-        let a = MessageId::generate();
-        let b = MessageId::generate();
-        for (id, destination) in [(a, irc("#a")), (b, irc("#b"))] {
-            repo.store(id, &message(None), &destination, at(0))
-                .await
-                .unwrap();
-            repo.schedule_retry(id, 3, at(60_000), "missing room key")
-                .await
-                .unwrap();
+        let other_room = ReceivedMessage::Encrypted(EncryptedMessage::new(
+            MatrixRoom::new("!other:example.org").unwrap(),
+            MatrixEventId::new("$other").unwrap(),
+            SenderName::new("alice").unwrap(),
+            EncryptedMatrixEvent::new("{}").unwrap(),
+        ));
+        let first = MessageId::generate();
+        let second = MessageId::generate();
+        let delivered = MessageId::generate();
+        for (id, message, destination) in [
+            (first, encrypted("$1"), irc("#a")),
+            (MessageId::generate(), message(None), irc("#a")),
+            (MessageId::generate(), other_room, irc("#a")),
+            (delivered, encrypted("$2"), irc("#a")),
+            (second, encrypted("$3"), irc("#b")),
+        ] {
+            repo.store(id, &message, &destination, at(0)).await.unwrap();
         }
+        repo.mark_delivered(delivered, at(1)).await.unwrap();
 
-        repo.retry_now(&irc("#a"), at(5_000)).await.unwrap();
+        let pending = repo
+            .pending_decryptions(&MatrixRoom::new("!room:example.org").unwrap())
+            .await
+            .unwrap();
 
-        let next_attempt_at = |destination| {
-            let repo = repo.clone();
-            async move {
-                let next = repo.next_delivery(&destination).await.unwrap().unwrap();
-                (next.attempts(), next.next_attempt_at())
-            }
+        let pending: Vec<_> = pending
+            .iter()
+            .map(|p| {
+                (
+                    p.id(),
+                    ReceivedMessage::Encrypted(p.message().clone()),
+                    p.destination().clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pending,
+            vec![
+                (first, encrypted("$1"), irc("#a")),
+                (second, encrypted("$3"), irc("#b")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn decrypted_message_keeps_its_place_in_the_queue() {
+        let repo = SqliteMessageRepository::in_memory().unwrap();
+        let first = MessageId::generate();
+        let second = MessageId::generate();
+        repo.store(first, &encrypted("$1"), &irc("#a"), at(0))
+            .await
+            .unwrap();
+        repo.store(second, &message(None), &irc("#a"), at(0))
+            .await
+            .unwrap();
+        let ReceivedMessage::Encrypted(stored) = encrypted("$1") else {
+            unreachable!()
         };
-        assert_eq!(next_attempt_at(irc("#a")).await, (3, at(5_000)));
-        assert_eq!(next_attempt_at(irc("#b")).await, (3, at(60_000)));
+        let decrypted = stored.decrypted(MessageKind::Normal, MessageBody::new("hi").unwrap());
+
+        repo.store_decrypted(first, &decrypted).await.unwrap();
+
+        let next = repo.next_delivery(&irc("#a")).await.unwrap().unwrap();
+        assert_eq!(
+            (next.id(), next.message()),
+            (first, &ReceivedMessage::Readable(decrypted))
+        );
+        let room = MatrixRoom::new("!room:example.org").unwrap();
+        assert!(repo.pending_decryptions(&room).await.unwrap().is_empty());
     }
 }

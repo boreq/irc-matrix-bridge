@@ -168,6 +168,35 @@ impl Delivery {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingDecryption {
+    id: MessageId,
+    message: EncryptedMessage,
+    destination: Channel,
+}
+
+impl PendingDecryption {
+    pub fn new(id: MessageId, message: EncryptedMessage, destination: Channel) -> Self {
+        Self {
+            id,
+            message,
+            destination,
+        }
+    }
+
+    pub fn id(&self) -> MessageId {
+        self.id
+    }
+
+    pub fn message(&self) -> &EncryptedMessage {
+        &self.message
+    }
+
+    pub fn destination(&self) -> &Channel {
+        &self.destination
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MessageId {
     uuid: Uuid,

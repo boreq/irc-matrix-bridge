@@ -16,8 +16,8 @@ use irc_bridge::adapters::irc::IrcMessageSender;
 use irc_bridge::adapters::matrix::{MatrixMessageDecryptor, MatrixMessageSender};
 use irc_bridge::adapters::sqlite::SqliteMessageRepository;
 use irc_bridge::adapters::waker::NotifyWaker;
+use irc_bridge::application::commands::decrypt_stored_messages::DecryptStoredMessagesHandler;
 use irc_bridge::application::commands::relay_stored_message::RelayStoredMessageHandler;
-use irc_bridge::application::commands::retry_pending_messages::RetryPendingMessagesHandler;
 use irc_bridge::application::commands::store_received_message::StoreReceivedMessageHandler;
 use irc_bridge::application::ports::{Clock, ConnectionHealth, DeliveryWaker, MessageSender};
 use irc_bridge::application::queries::bridge_metrics::BridgeMetricsHandler;
@@ -109,9 +109,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let retry_pending_messages = Arc::new(RetryPendingMessagesHandler::new(
-        bridges.clone(),
+    let decrypt_stored_messages = Arc::new(DecryptStoredMessagesHandler::new(
         repository.clone(),
+        Arc::new(MatrixMessageDecryptor::new(matrix.client.clone())),
         waker.clone(),
         clock.clone(),
     ));
@@ -119,7 +119,6 @@ async fn main() -> anyhow::Result<()> {
     let relay_stored_message = Arc::new(RelayStoredMessageHandler::new(
         repository,
         senders,
-        Arc::new(MatrixMessageDecryptor::new(matrix.client.clone())),
         clock.clone(),
         RetryPolicy::default(),
     ));
@@ -146,7 +145,7 @@ async fn main() -> anyhow::Result<()> {
             rooms,
             skip_backlog: matrix.fresh_login,
             store_received_message,
-            retry_pending_messages,
+            decrypt_stored_messages,
             waker,
             health,
         }
