@@ -30,22 +30,31 @@ impl DecryptStoredMessagesHandler {
     }
 
     pub async fn handle(&self, command: DecryptStoredMessages) -> anyhow::Result<()> {
+        let now = self.clock.now();
         for pending in self.repository.pending_decryptions(&command.room).await? {
+            let room_id = command.room.id();
+            let event_id = pending.message().event_id().as_str();
             match self.decryptor.decrypt(pending.message()).await {
                 Ok(Some(message)) => {
                     self.repository
                         .store_decrypted(pending.id(), &message)
                         .await?
                 }
-                Ok(None) => {
+                Ok(None) => self.repository.mark_delivered(pending.id(), now).await?,
+                Err(error) if pending.timed_out(now) => {
+                    tracing::warn!(
+                        room_id,
+                        event_id,
+                        "giving up on decrypting stored message: {error:#}"
+                    );
                     self.repository
-                        .mark_delivered(pending.id(), self.clock.now())
+                        .store_decrypted(pending.id(), &pending.message().undecryptable())
                         .await?
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        room_id = %command.room.id(),
-                        event_id = %pending.message().event_id().as_str(),
+                    tracing::debug!(
+                        room_id,
+                        event_id,
                         "can't decrypt stored message yet: {error:#}"
                     );
                     continue;
@@ -164,12 +173,20 @@ mod tests {
         }
     }
 
-    struct FixedClock;
+    struct FixedClock {
+        now: DateTime,
+    }
 
     impl Clock for FixedClock {
         fn now(&self) -> DateTime {
-            DateTime::from_unix_millis(0).unwrap()
+            self.now
         }
+    }
+
+    const THIRTY_MINUTES: i64 = 30 * 60 * 1_000;
+
+    fn at(unix_millis: i64) -> DateTime {
+        DateTime::from_unix_millis(unix_millis).unwrap()
     }
 
     fn room() -> MatrixRoom {
@@ -197,18 +214,20 @@ mod tests {
                 EncryptedMatrixEvent::new(event).unwrap(),
             ),
             destination(),
+            at(0),
         )
     }
 
     fn handler(
         repository: Arc<FakeRepository>,
         waker: Arc<FakeWaker>,
+        now: DateTime,
     ) -> DecryptStoredMessagesHandler {
         DecryptStoredMessagesHandler::new(
             repository,
             Arc::new(FakeDecryptor),
             waker,
-            Arc::new(FixedClock),
+            Arc::new(FixedClock { now }),
         )
     }
 
@@ -223,7 +242,7 @@ mod tests {
         ];
         let waker = Arc::new(FakeWaker::default());
 
-        handler(repository.clone(), waker.clone())
+        handler(repository.clone(), waker.clone(), at(0))
             .handle(DecryptStoredMessages { room: room() })
             .await
             .unwrap();
@@ -243,12 +262,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leaves_messages_without_their_room_key_alone() {
+    async fn waits_up_to_thirty_minutes_for_a_missing_room_key() {
         let repository = Arc::new(FakeRepository::default());
         *repository.pending.lock().unwrap() = vec![pending(1, "missing key")];
         let waker = Arc::new(FakeWaker::default());
 
-        handler(repository.clone(), waker.clone())
+        handler(repository.clone(), waker.clone(), at(THIRTY_MINUTES - 1))
             .handle(DecryptStoredMessages { room: room() })
             .await
             .unwrap();
@@ -256,5 +275,23 @@ mod tests {
         assert!(repository.decrypted.lock().unwrap().is_empty());
         assert!(repository.delivered.lock().unwrap().is_empty());
         assert!(waker.woken.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn relays_a_placeholder_once_thirty_minutes_have_passed() {
+        let repository = Arc::new(FakeRepository::default());
+        *repository.pending.lock().unwrap() = vec![pending(1, "missing key")];
+        let waker = Arc::new(FakeWaker::default());
+
+        handler(repository.clone(), waker.clone(), at(THIRTY_MINUTES))
+            .handle(DecryptStoredMessages { room: room() })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *repository.decrypted.lock().unwrap(),
+            vec![(id(1), "<alice> [unable to decrypt]".to_owned())]
+        );
+        assert_eq!(*waker.woken.lock().unwrap(), vec![destination().network()]);
     }
 }

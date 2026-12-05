@@ -283,7 +283,8 @@ impl MessageRepository for SqliteMessageRepository {
         let (network, channel) = channel_columns(&Channel::Matrix(room.clone()));
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, external_id, sender, body, destination_network, destination_channel
+                "SELECT id, external_id, sender, body, destination_network, destination_channel,
+                        received_at
                  FROM messages
                  WHERE source_network = ?1 AND source_channel = ?2
                    AND kind = 'encrypted' AND status = 'pending'
@@ -298,12 +299,21 @@ impl MessageRepository for SqliteMessageRepository {
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows.into_iter()
                 .map(
-                    |(id, event_id, sender, body, destination_network, destination_channel)| {
+                    |(
+                        id,
+                        event_id,
+                        sender,
+                        body,
+                        destination_network,
+                        destination_channel,
+                        received_at,
+                    )| {
                         let event_id = event_id.context("encrypted message without an event id")?;
                         Ok(PendingDecryption::new(
                             id_from_column(&id)?,
@@ -314,6 +324,8 @@ impl MessageRepository for SqliteMessageRepository {
                                 EncryptedMatrixEvent::new(&body)?,
                             ),
                             channel_from_columns(&destination_network, destination_channel)?,
+                            DateTime::from_unix_millis(received_at)
+                                .with_context(|| format!("invalid timestamp {received_at}"))?,
                         ))
                     },
                 )
@@ -645,16 +657,18 @@ mod tests {
         let first = MessageId::generate();
         let second = MessageId::generate();
         let delivered = MessageId::generate();
-        for (id, message, destination) in [
-            (first, encrypted("$1"), irc("#a")),
-            (MessageId::generate(), message(None), irc("#a")),
-            (MessageId::generate(), other_room, irc("#a")),
-            (delivered, encrypted("$2"), irc("#a")),
-            (second, encrypted("$3"), irc("#b")),
+        for (id, message, destination, received_at) in [
+            (first, encrypted("$1"), irc("#a"), at(10)),
+            (MessageId::generate(), message(None), irc("#a"), at(20)),
+            (MessageId::generate(), other_room, irc("#a"), at(30)),
+            (delivered, encrypted("$2"), irc("#a"), at(40)),
+            (second, encrypted("$3"), irc("#b"), at(50)),
         ] {
-            repo.store(id, &message, &destination, at(0)).await.unwrap();
+            repo.store(id, &message, &destination, received_at)
+                .await
+                .unwrap();
         }
-        repo.mark_delivered(delivered, at(1)).await.unwrap();
+        repo.mark_delivered(delivered, at(60)).await.unwrap();
 
         let pending = repo
             .pending_decryptions(&MatrixRoom::new("!room:example.org").unwrap())
@@ -668,14 +682,15 @@ mod tests {
                     p.id(),
                     ReceivedMessage::Encrypted(p.message().clone()),
                     p.destination().clone(),
+                    p.received_at(),
                 )
             })
             .collect();
         assert_eq!(
             pending,
             vec![
-                (first, encrypted("$1"), irc("#a")),
-                (second, encrypted("$3"), irc("#b")),
+                (first, encrypted("$1"), irc("#a"), at(10)),
+                (second, encrypted("$3"), irc("#b"), at(50)),
             ]
         );
     }

@@ -173,14 +173,23 @@ pub struct PendingDecryption {
     id: MessageId,
     message: EncryptedMessage,
     destination: Channel,
+    received_at: DateTime,
 }
 
 impl PendingDecryption {
-    pub fn new(id: MessageId, message: EncryptedMessage, destination: Channel) -> Self {
+    const TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+    pub fn new(
+        id: MessageId,
+        message: EncryptedMessage,
+        destination: Channel,
+        received_at: DateTime,
+    ) -> Self {
         Self {
             id,
             message,
             destination,
+            received_at,
         }
     }
 
@@ -194,6 +203,14 @@ impl PendingDecryption {
 
     pub fn destination(&self) -> &Channel {
         &self.destination
+    }
+
+    pub fn received_at(&self) -> DateTime {
+        self.received_at
+    }
+
+    pub fn timed_out(&self, now: DateTime) -> bool {
+        self.received_at + Self::TIMEOUT <= now
     }
 }
 
@@ -382,6 +399,15 @@ impl EncryptedMessage {
             self.sender.clone(),
             kind,
             body,
+        )
+    }
+
+    pub fn undecryptable(&self) -> Message {
+        self.decrypted(
+            MessageKind::Normal,
+            MessageBody {
+                text: "[unable to decrypt]".to_owned(),
+            },
         )
     }
 }
@@ -728,6 +754,29 @@ mod tests {
         assert_eq!(decrypted.matrix_event_id(), received.matrix_event_id());
         assert_eq!(decrypted.sender(), received.sender());
         assert_eq!(decrypted.relay_text(), "* alice waves");
+        assert_eq!(
+            encrypted.undecryptable().relay_text(),
+            "<alice> [unable to decrypt]"
+        );
+    }
+
+    #[test]
+    fn pending_decryption_times_out_thirty_minutes_after_it_was_received() {
+        let at = |unix_millis| DateTime::from_unix_millis(unix_millis).unwrap();
+        let pending = PendingDecryption::new(
+            MessageId::generate(),
+            EncryptedMessage::new(
+                MatrixRoom::new("!room").unwrap(),
+                MatrixEventId::new("$event").unwrap(),
+                SenderName::new("alice").unwrap(),
+                EncryptedMatrixEvent::new("{}").unwrap(),
+            ),
+            Channel::Matrix(MatrixRoom::new("!other").unwrap()),
+            at(1_000),
+        );
+
+        assert!(!pending.timed_out(at(1_000 + 30 * 60 * 1_000 - 1)));
+        assert!(pending.timed_out(at(1_000 + 30 * 60 * 1_000)));
     }
 
     #[test]
