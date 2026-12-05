@@ -2,7 +2,10 @@ use async_trait::async_trait;
 
 use crate::domain::metrics::PendingDestination;
 use crate::domain::time::DateTime;
-use crate::domain::{Channel, Delivery, Message, MessageId, Network};
+use crate::domain::{
+    Channel, Delivery, EncryptedMessage, MatrixRoom, Message, MessageId, Network,
+    PendingDecryption, ReceivedMessage,
+};
 use crate::errors::Result;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,7 +19,7 @@ pub trait MessageRepository: Send + Sync {
     async fn store(
         &self,
         id: MessageId,
-        message: &Message,
+        message: &ReceivedMessage,
         destination: &Channel,
         now: DateTime,
     ) -> anyhow::Result<StoreOutcome>;
@@ -35,12 +38,27 @@ pub trait MessageRepository: Send + Sync {
         error: &str,
     ) -> anyhow::Result<()>;
 
-    async fn mark_failed(&self, id: MessageId, attempts: u32, error: &str) -> anyhow::Result<()>;
+    async fn pending_decryptions(
+        &self,
+        room: &MatrixRoom,
+    ) -> anyhow::Result<Vec<PendingDecryption>>;
+
+    async fn store_decrypted(&self, id: MessageId, message: &Message) -> anyhow::Result<()>;
 }
 
 #[async_trait]
 pub trait MessageSender: Send + Sync {
-    async fn send(&self, delivery: &Delivery) -> anyhow::Result<()>;
+    async fn send(
+        &self,
+        id: MessageId,
+        message: &Message,
+        destination: &Channel,
+    ) -> anyhow::Result<()>;
+}
+
+#[async_trait]
+pub trait MessageDecryptor: Send + Sync {
+    async fn decrypt(&self, message: &EncryptedMessage) -> anyhow::Result<Option<Message>>;
 }
 
 pub trait DeliveryWaker: Send + Sync {

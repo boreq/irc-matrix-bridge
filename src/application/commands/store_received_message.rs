@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use crate::application::ports::{Clock, DeliveryWaker, MessageRepository, StoreOutcome};
-use crate::domain::{Bridges, Message, MessageId};
+use crate::domain::{Bridges, MessageId, ReceivedMessage};
 
 pub struct StoreReceivedMessage {
-    pub message: Message,
+    pub message: ReceivedMessage,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl StoreReceivedMessageHandler {
         command: StoreReceivedMessage,
     ) -> anyhow::Result<StoreReceivedMessageOutcome> {
         let message = command.message;
-        let Some(destination) = self.bridges.destination(message.source()) else {
+        let Some(destination) = self.bridges.destination(&message.source()) else {
             return Ok(StoreReceivedMessageOutcome::NotBridged);
         };
 

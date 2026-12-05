@@ -13,9 +13,10 @@ use irc_bridge::adapters::clock::SystemClock;
 use irc_bridge::adapters::config::TomlConfigLoader;
 use irc_bridge::adapters::connection_health::InMemoryConnectionHealth;
 use irc_bridge::adapters::irc::IrcMessageSender;
-use irc_bridge::adapters::matrix::MatrixMessageSender;
+use irc_bridge::adapters::matrix::{MatrixMessageDecryptor, MatrixMessageSender};
 use irc_bridge::adapters::sqlite::SqliteMessageRepository;
 use irc_bridge::adapters::waker::NotifyWaker;
+use irc_bridge::application::commands::decrypt_stored_messages::DecryptStoredMessagesHandler;
 use irc_bridge::application::commands::relay_stored_message::RelayStoredMessageHandler;
 use irc_bridge::application::commands::store_received_message::StoreReceivedMessageHandler;
 use irc_bridge::application::ports::{Clock, ConnectionHealth, DeliveryWaker, MessageSender};
@@ -108,6 +109,12 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let decrypt_stored_messages = Arc::new(DecryptStoredMessagesHandler::new(
+        repository.clone(),
+        Arc::new(MatrixMessageDecryptor::new(matrix.client.clone())),
+        waker.clone(),
+        clock.clone(),
+    ));
     let pending_destinations = Arc::new(PendingDestinationsHandler::new(repository.clone()));
     let relay_stored_message = Arc::new(RelayStoredMessageHandler::new(
         repository,
@@ -138,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
             rooms,
             skip_backlog: matrix.fresh_login,
             store_received_message,
+            decrypt_stored_messages,
             waker,
             health,
         }

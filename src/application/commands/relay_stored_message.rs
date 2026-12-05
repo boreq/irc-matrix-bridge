@@ -6,7 +6,7 @@ use anyhow::{Context, anyhow};
 
 use crate::application::ports::{Clock, MessageRepository, MessageSender};
 use crate::domain::time::DateTime;
-use crate::domain::{Channel, Network, RetryPolicy};
+use crate::domain::{Channel, Network, ReceivedMessage, RetryPolicy};
 
 pub struct RelayStoredMessage {
     pub destination: Channel,
@@ -16,8 +16,8 @@ pub struct RelayStoredMessage {
 pub enum RelayStoredMessageOutcome {
     Delivered,
     RetryScheduled { at: DateTime },
-    GaveUp,
     NotDue { at: DateTime },
+    WaitingForDecryption,
     NothingPending,
 }
 
@@ -59,6 +59,9 @@ impl RelayStoredMessageHandler {
         let Some(delivery) = self.repository.next_delivery(&destination).await? else {
             return Ok(RelayStoredMessageOutcome::NothingPending);
         };
+        let ReceivedMessage::Readable(message) = delivery.message() else {
+            return Ok(RelayStoredMessageOutcome::WaitingForDecryption);
+        };
         let now = self.clock.now();
         if delivery.next_attempt_at() > now {
             return Ok(RelayStoredMessageOutcome::NotDue {
@@ -66,9 +69,12 @@ impl RelayStoredMessageHandler {
             });
         }
 
-        let sent = tokio::time::timeout(self.send_timeout, sender.send(&delivery))
-            .await
-            .unwrap_or_else(|_| Err(anyhow!("timed out")));
+        let sent = tokio::time::timeout(
+            self.send_timeout,
+            sender.send(delivery.id(), message, &destination),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("timed out")));
         let error = match sent {
             Ok(()) => {
                 self.repository.mark_delivered(delivery.id(), now).await?;
@@ -78,23 +84,12 @@ impl RelayStoredMessageHandler {
         };
 
         let attempts = delivery.attempts() + 1;
-        match self.retry.delay_after(attempts) {
-            Some(delay) => {
-                tracing::warn!(%destination, attempts, %error, "delivery failed, will retry");
-                let at = now + delay;
-                self.repository
-                    .schedule_retry(delivery.id(), attempts, at, &error)
-                    .await?;
-                Ok(RelayStoredMessageOutcome::RetryScheduled { at })
-            }
-            None => {
-                tracing::error!(%destination, attempts, %error, "delivery failed, giving up");
-                self.repository
-                    .mark_failed(delivery.id(), attempts, &error)
-                    .await?;
-                Ok(RelayStoredMessageOutcome::GaveUp)
-            }
-        }
+        tracing::warn!(%destination, attempts, %error, "delivery failed, will retry");
+        let at = now + self.retry.delay_after(attempts);
+        self.repository
+            .schedule_retry(delivery.id(), attempts, at, &error)
+            .await?;
+        Ok(RelayStoredMessageOutcome::RetryScheduled { at })
     }
 }
 
@@ -107,8 +102,9 @@ mod tests {
     use super::*;
     use crate::application::ports::StoreOutcome;
     use crate::domain::{
-        Delivery, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message, MessageBody,
-        MessageId, MessageKind,
+        Delivery, EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName,
+        IrcNetworkName, MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
+        PendingDecryption, SenderName,
     };
     use uuid::Uuid;
 
@@ -116,7 +112,6 @@ mod tests {
     struct FakeRepository {
         pending: Mutex<Vec<Delivery>>,
         delivered: Mutex<Vec<MessageId>>,
-        failed: Mutex<Vec<MessageId>>,
     }
 
     #[async_trait]
@@ -124,7 +119,7 @@ mod tests {
         async fn store(
             &self,
             _: MessageId,
-            _: &Message,
+            _: &ReceivedMessage,
             _: &Channel,
             _: DateTime,
         ) -> anyhow::Result<StoreOutcome> {
@@ -172,26 +167,31 @@ mod tests {
             Ok(())
         }
 
-        async fn mark_failed(&self, id: MessageId, _: u32, _: &str) -> anyhow::Result<()> {
-            self.pending.lock().unwrap().retain(|d| d.id() != id);
-            self.failed.lock().unwrap().push(id);
-            Ok(())
+        async fn pending_decryptions(
+            &self,
+            _: &MatrixRoom,
+        ) -> anyhow::Result<Vec<PendingDecryption>> {
+            unimplemented!()
+        }
+
+        async fn store_decrypted(&self, _: MessageId, _: &Message) -> anyhow::Result<()> {
+            unimplemented!()
         }
     }
 
     #[derive(Default)]
     struct FakeSender {
         broken: bool,
-        sent: Mutex<Vec<MessageId>>,
+        sent: Mutex<Vec<String>>,
     }
 
     #[async_trait]
     impl MessageSender for FakeSender {
-        async fn send(&self, delivery: &Delivery) -> anyhow::Result<()> {
+        async fn send(&self, _: MessageId, message: &Message, _: &Channel) -> anyhow::Result<()> {
             if self.broken {
                 anyhow::bail!("broken");
             }
-            self.sent.lock().unwrap().push(delivery.id());
+            self.sent.lock().unwrap().push(message.relay_text());
             Ok(())
         }
     }
@@ -220,15 +220,30 @@ mod tests {
     fn delivery(n: u128, attempts: u32) -> Delivery {
         Delivery::new(
             id(n),
-            Message::new(
+            ReceivedMessage::Readable(Message::new(
                 Channel::Matrix(MatrixRoom::new("!room").unwrap()),
                 None,
-                "alice".into(),
+                SenderName::new("alice").unwrap(),
                 MessageKind::Normal,
                 MessageBody::new(&format!("message {n}")).unwrap(),
-            ),
+            )),
             destination(),
             attempts,
+            DateTime::from_unix_millis(0).unwrap(),
+        )
+    }
+
+    fn encrypted(n: u128) -> Delivery {
+        Delivery::new(
+            id(n),
+            ReceivedMessage::Encrypted(EncryptedMessage::new(
+                MatrixRoom::new("!room").unwrap(),
+                MatrixEventId::new(&format!("${n}")).unwrap(),
+                SenderName::new("alice").unwrap(),
+                EncryptedMatrixEvent::new("{}").unwrap(),
+            )),
+            destination(),
+            0,
             DateTime::from_unix_millis(0).unwrap(),
         )
     }
@@ -236,7 +251,6 @@ mod tests {
     fn handler(
         repository: Arc<FakeRepository>,
         sender: Arc<FakeSender>,
-        retry: RetryPolicy,
     ) -> RelayStoredMessageHandler {
         RelayStoredMessageHandler::new(
             repository,
@@ -244,7 +258,7 @@ mod tests {
             Arc::new(FixedClock {
                 now: DateTime::from_unix_millis(1_000).unwrap(),
             }),
-            retry,
+            RetryPolicy::default(),
         )
     }
 
@@ -259,7 +273,7 @@ mod tests {
         let repository = Arc::new(FakeRepository::default());
         *repository.pending.lock().unwrap() = vec![delivery(1, 0), delivery(2, 0)];
         let sender = Arc::new(FakeSender::default());
-        let handler = handler(repository.clone(), sender.clone(), RetryPolicy::default());
+        let handler = handler(repository.clone(), sender.clone());
 
         for _ in 0..2 {
             assert_eq!(
@@ -271,7 +285,10 @@ mod tests {
             handler.handle(command()).await.unwrap(),
             RelayStoredMessageOutcome::NothingPending
         );
-        assert_eq!(*sender.sent.lock().unwrap(), vec![id(1), id(2)]);
+        assert_eq!(
+            *sender.sent.lock().unwrap(),
+            vec!["<alice> message 1", "<alice> message 2"]
+        );
         assert_eq!(*repository.delivered.lock().unwrap(), vec![id(1), id(2)]);
     }
 
@@ -283,7 +300,7 @@ mod tests {
             broken: true,
             ..FakeSender::default()
         });
-        let handler = handler(repository.clone(), sender.clone(), RetryPolicy::default());
+        let handler = handler(repository.clone(), sender.clone());
 
         assert_eq!(
             handler.handle(command()).await.unwrap(),
@@ -308,24 +325,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gives_up_after_max_attempts() {
+    async fn never_gives_up_on_a_failing_message() {
         let repository = Arc::new(FakeRepository::default());
-        *repository.pending.lock().unwrap() = vec![delivery(1, 2)];
+        *repository.pending.lock().unwrap() = vec![delivery(1, 1_000)];
         let sender = Arc::new(FakeSender {
             broken: true,
             ..FakeSender::default()
         });
-        let retry = RetryPolicy::new(3, Duration::from_secs(1), Duration::from_secs(600));
-        let handler = handler(repository.clone(), sender, retry);
+        let handler = handler(repository.clone(), sender);
 
         assert_eq!(
             handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::GaveUp
+            RelayStoredMessageOutcome::RetryScheduled {
+                at: DateTime::from_unix_millis(601_000).unwrap()
+            }
         );
-        assert_eq!(*repository.failed.lock().unwrap(), vec![id(1)]);
-        assert_eq!(
-            handler.handle(command()).await.unwrap(),
-            RelayStoredMessageOutcome::NothingPending
-        );
+        let pending = repository.pending.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].id(), pending[0].attempts()), (id(1), 1_001));
+    }
+
+    #[tokio::test]
+    async fn encrypted_message_holds_back_later_ones_until_decrypted() {
+        let repository = Arc::new(FakeRepository::default());
+        *repository.pending.lock().unwrap() = vec![encrypted(1), delivery(2, 0)];
+        let sender = Arc::new(FakeSender::default());
+        let handler = handler(repository.clone(), sender.clone());
+
+        for _ in 0..2 {
+            assert_eq!(
+                handler.handle(command()).await.unwrap(),
+                RelayStoredMessageOutcome::WaitingForDecryption
+            );
+        }
+        assert!(sender.sent.lock().unwrap().is_empty());
+        let pending = repository.pending.lock().unwrap();
+        assert_eq!((pending[0].id(), pending[0].attempts()), (id(1), 0));
+        assert_eq!(pending[1].attempts(), 0);
     }
 }
