@@ -315,6 +315,27 @@ impl Message {
         }
     }
 
+    pub fn membership_changed(
+        source: Channel,
+        matrix_event_id: Option<MatrixEventId>,
+        sender: SenderName,
+        change: MembershipChange,
+    ) -> Self {
+        let text = match change {
+            MembershipChange::Joined => "joined the room",
+            MembershipChange::Left => "left the room",
+        };
+        Self::new(
+            source,
+            matrix_event_id,
+            sender,
+            MessageKind::Action,
+            MessageBody {
+                text: text.to_owned(),
+            },
+        )
+    }
+
     pub fn source(&self) -> &Channel {
         &self.source
     }
@@ -345,6 +366,12 @@ impl Message {
     pub fn relay_text(&self) -> String {
         self.relay_line(self.body.as_str())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MembershipChange {
+    Joined,
+    Left,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -729,6 +756,25 @@ mod tests {
     fn prepends_sender_nick() {
         assert_eq!(message(MessageKind::Normal).relay_text(), "<alice> hello");
         assert_eq!(message(MessageKind::Action).relay_text(), "* alice hello");
+    }
+
+    #[test]
+    fn announces_who_joined_and_left() {
+        let announce = |change| {
+            Message::membership_changed(
+                matrix("!room"),
+                None,
+                SenderName::new("alice").unwrap(),
+                change,
+            )
+            .relay_text()
+        };
+
+        assert_eq!(
+            announce(MembershipChange::Joined),
+            "* alice joined the room"
+        );
+        assert_eq!(announce(MembershipChange::Left), "* alice left the room");
     }
 
     #[test]

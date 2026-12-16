@@ -7,8 +7,12 @@ use futures::StreamExt;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::event_handler::RawEvent;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
-use matrix_sdk::ruma::events::room::member::StrippedRoomMemberEvent;
+use matrix_sdk::ruma::events::room::member::{
+    MembershipChange as MatrixMembershipChange, OriginalSyncRoomMemberEvent,
+    StrippedRoomMemberEvent,
+};
 use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
+use matrix_sdk::ruma::events::{AnySyncStateEvent, AnySyncTimelineEvent, SyncStateEvent};
 use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Client, LoopCtrl, Room, RoomState};
 use tokio::time::MissedTickBehavior;
@@ -22,8 +26,8 @@ use crate::application::commands::store_received_message::{
 };
 use crate::application::ports::{ConnectionHealth, DeliveryWaker};
 use crate::domain::{
-    Channel, EncryptedMatrixEvent, EncryptedMessage, MatrixEventId, MatrixRoom, Message, Network,
-    ReceivedMessage, SenderName,
+    Channel, EncryptedMatrixEvent, EncryptedMessage, MatrixEventId, MatrixRoom, MembershipChange,
+    Message, Network, ReceivedMessage, SenderName,
 };
 use crate::errors::Result;
 
@@ -172,6 +176,28 @@ impl MatrixEntrypoint {
             },
         );
 
+        for room_id in &self.rooms {
+            let handler = self.store_received_message.clone();
+            self.client.add_room_event_handler(
+                room_id,
+                move |event: AnySyncTimelineEvent, room: Room, client: Client| {
+                    let handler = handler.clone();
+                    async move {
+                        let AnySyncTimelineEvent::State(AnySyncStateEvent::RoomMember(
+                            SyncStateEvent::Original(event),
+                        )) = event
+                        else {
+                            return;
+                        };
+                        if client.user_id() == Some(&event.state_key) {
+                            return;
+                        }
+                        on_membership_change(event, room, &handler).await;
+                    }
+                },
+            );
+        }
+
         let waker = self.waker.clone();
         self.client.add_event_handler(
             move |event: StrippedRoomMemberEvent, room: Room, client: Client| {
@@ -232,6 +258,37 @@ async fn on_encrypted_message(
             event_id,
             sender?,
             EncryptedMatrixEvent::new(raw.get())?,
+        )))
+    });
+    store(message, &room, handler).await;
+}
+
+async fn on_membership_change(
+    event: OriginalSyncRoomMemberEvent,
+    room: Room,
+    handler: &StoreReceivedMessageHandler,
+) {
+    let (change, displayname) = match event.membership_change() {
+        MatrixMembershipChange::Joined | MatrixMembershipChange::InvitationAccepted => (
+            MembershipChange::Joined,
+            event.content.displayname.as_deref(),
+        ),
+        MatrixMembershipChange::Left => (
+            MembershipChange::Left,
+            event
+                .prev_content()
+                .and_then(|content| content.displayname.as_deref()),
+        ),
+        _ => return,
+    };
+    let name = displayname.unwrap_or(event.state_key.localpart());
+    let sender = SenderName::new(name).or_else(|_| SenderName::new(event.state_key.as_str()));
+    let message = origin(&room, &event.event_id).and_then(|(source, event_id)| {
+        Ok(ReceivedMessage::Readable(Message::membership_changed(
+            Channel::Matrix(source),
+            Some(event_id),
+            sender?,
+            change,
         )))
     });
     store(message, &room, handler).await;
