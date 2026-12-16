@@ -322,17 +322,20 @@ impl Message {
         change: MembershipChange,
     ) -> Self {
         let text = match change {
-            MembershipChange::Joined => "joined the matrix room",
-            MembershipChange::Left => "left the matrix room",
+            MembershipChange::Joined => "joined the matrix room".to_owned(),
+            MembershipChange::Left => "left the matrix room".to_owned(),
+            MembershipChange::Kicked { by } => format!("was kicked from the matrix room by {by}"),
+            MembershipChange::Banned { by } => format!("was banned from the matrix room by {by}"),
+            MembershipChange::KickedAndBanned { by } => {
+                format!("was kicked and banned from the matrix room by {by}")
+            }
         };
         Self::new(
             source,
             matrix_event_id,
             sender,
             MessageKind::Action,
-            MessageBody {
-                text: text.to_owned(),
-            },
+            MessageBody { text },
         )
     }
 
@@ -368,10 +371,13 @@ impl Message {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MembershipChange {
     Joined,
     Left,
+    Kicked { by: SenderName },
+    Banned { by: SenderName },
+    KickedAndBanned { by: SenderName },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -777,6 +783,24 @@ mod tests {
         assert_eq!(
             announce(MembershipChange::Left),
             "* @alice:example.org left the matrix room"
+        );
+        assert_eq!(
+            announce(MembershipChange::Kicked {
+                by: SenderName::new("@mod:example.org").unwrap()
+            }),
+            "* @alice:example.org was kicked from the matrix room by @mod:example.org"
+        );
+        assert_eq!(
+            announce(MembershipChange::Banned {
+                by: SenderName::new("@mod:example.org").unwrap()
+            }),
+            "* @alice:example.org was banned from the matrix room by @mod:example.org"
+        );
+        assert_eq!(
+            announce(MembershipChange::KickedAndBanned {
+                by: SenderName::new("@mod:example.org").unwrap()
+            }),
+            "* @alice:example.org was kicked and banned from the matrix room by @mod:example.org"
         );
     }
 

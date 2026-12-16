@@ -268,11 +268,17 @@ async fn on_membership_change(
     room: Room,
     handler: &StoreReceivedMessageHandler,
 ) {
+    let moderator = || SenderName::new(event.sender.as_str());
     let change = match event.membership_change() {
         MatrixMembershipChange::Joined | MatrixMembershipChange::InvitationAccepted => {
-            MembershipChange::Joined
+            Ok(MembershipChange::Joined)
         }
-        MatrixMembershipChange::Left => MembershipChange::Left,
+        MatrixMembershipChange::Left => Ok(MembershipChange::Left),
+        MatrixMembershipChange::Kicked => moderator().map(|by| MembershipChange::Kicked { by }),
+        MatrixMembershipChange::Banned => moderator().map(|by| MembershipChange::Banned { by }),
+        MatrixMembershipChange::KickedAndBanned => {
+            moderator().map(|by| MembershipChange::KickedAndBanned { by })
+        }
         _ => return,
     };
     let message = origin(&room, &event.event_id).and_then(|(source, event_id)| {
@@ -280,7 +286,7 @@ async fn on_membership_change(
             Channel::Matrix(source),
             Some(event_id),
             SenderName::new(event.state_key.as_str())?,
-            change,
+            change?,
         )))
     });
     store(message, &room, handler).await;
