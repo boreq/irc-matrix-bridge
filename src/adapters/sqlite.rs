@@ -10,9 +10,10 @@ use crate::application::ports::{MessageRepository, QueueStatsReader, StoreOutcom
 use crate::domain::metrics::PendingDestination;
 use crate::domain::time::DateTime;
 use crate::domain::{
-    Channel, Delivery, EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName,
-    IrcNetworkName, MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
-    Network, PendingDecryption, ReceivedMessage, SenderName,
+    AttachmentKind, AttachmentMessage, Channel, Delivery, EncryptedMatrixEvent, EncryptedMessage,
+    IrcChannel, IrcChannelName, IrcNetworkName, MatrixAttachment, MatrixEventId, MatrixRoom,
+    Message, MessageBody, MessageId, MessageKind, Network, PendingDecryption, ReceivedMessage,
+    SenderName,
 };
 
 const SCHEMA: &str = "
@@ -315,15 +316,15 @@ impl MessageRepository for SqliteMessageRepository {
         .await
     }
 
-    async fn store_decrypted(&self, id: MessageId, message: &Message) -> anyhow::Result<()> {
-        let message = ReceivedMessage::Readable(message.clone());
+    async fn store_resolved(&self, id: MessageId, message: &ReceivedMessage) -> anyhow::Result<()> {
+        let message = message.clone();
         self.with_conn(move |conn| {
             let (kind, body) = content_columns(&message);
             conn.execute(
                 "UPDATE messages
                  SET kind = ?2, body = ?3, attempts = 0, next_attempt_at = received_at,
                      last_error = NULL
-                 WHERE id = ?1 AND kind = 'encrypted'",
+                 WHERE id = ?1 AND kind NOT IN ('normal', 'action')",
                 params![id.to_string(), kind, body],
             )?;
             Ok(())
@@ -446,6 +447,15 @@ fn content_columns(message: &ReceivedMessage) -> (&'static str, &str) {
             (kind, message.body().as_str())
         }
         ReceivedMessage::Encrypted(message) => ("encrypted", message.event().as_str()),
+        ReceivedMessage::Attachment(message) => {
+            let kind = match message.attachment().kind() {
+                AttachmentKind::Image => "image",
+                AttachmentKind::Video => "video",
+                AttachmentKind::Audio => "audio",
+                AttachmentKind::File => "file",
+            };
+            (kind, message.attachment().content())
+        }
     }
 }
 
@@ -456,6 +466,25 @@ fn message_from_columns(
     kind: &str,
     body: &str,
 ) -> anyhow::Result<ReceivedMessage> {
+    let attachment_kind = match kind {
+        "image" => Some(AttachmentKind::Image),
+        "video" => Some(AttachmentKind::Video),
+        "audio" => Some(AttachmentKind::Audio),
+        "file" => Some(AttachmentKind::File),
+        _ => None,
+    };
+    if let Some(attachment_kind) = attachment_kind {
+        let Channel::Matrix(room) = source else {
+            anyhow::bail!("attachment from {source}");
+        };
+        let event_id = matrix_event_id.context("attachment without an event id")?;
+        return Ok(ReceivedMessage::Attachment(AttachmentMessage::new(
+            room,
+            event_id,
+            sender,
+            MatrixAttachment::new(attachment_kind, body)?,
+        )));
+    }
     let kind = match kind {
         "normal" => MessageKind::Normal,
         "action" => MessageKind::Action,
@@ -513,6 +542,7 @@ fn channel_from_columns(network: &str, name: String) -> anyhow::Result<Channel> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::UploadUrl;
 
     fn message(event_id: Option<&str>) -> ReceivedMessage {
         ReceivedMessage::Readable(Message::new(
@@ -795,18 +825,59 @@ mod tests {
         let ReceivedMessage::Encrypted(stored) = encrypted("$1") else {
             unreachable!()
         };
-        let decrypted = stored.decrypted(MessageKind::Normal, MessageBody::new("hi").unwrap());
+        let decrypted = ReceivedMessage::Readable(
+            stored.decrypted(MessageKind::Normal, MessageBody::new("hi").unwrap()),
+        );
 
-        repo.store_decrypted(first, &decrypted).await.unwrap();
+        repo.store_resolved(first, &decrypted).await.unwrap();
 
         let next = repo.next_delivery(&irc("#a")).await.unwrap().unwrap();
-        assert_eq!(
-            (next.id(), next.message()),
-            (first, &ReceivedMessage::Readable(decrypted))
-        );
+        assert_eq!((next.id(), next.message()), (first, &decrypted));
         assert_eq!((next.attempts(), next.next_attempt_at()), (0, at(5)));
         let room = MatrixRoom::new("!room:example.org").unwrap();
         assert!(repo.pending_decryptions(&room).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stores_attachments_until_replaced_by_their_announcement() {
+        let repo = SqliteMessageRepository::in_memory().unwrap();
+        let id = MessageId::generate();
+        let attachment = AttachmentMessage::new(
+            MatrixRoom::new("!room:example.org").unwrap(),
+            MatrixEventId::new("$1").unwrap(),
+            SenderName::new("alice").unwrap(),
+            MatrixAttachment::new(AttachmentKind::Video, r#"{"msgtype":"m.video"}"#).unwrap(),
+        );
+        repo.store(
+            id,
+            &ReceivedMessage::Attachment(attachment.clone()),
+            &irc("#a"),
+            at(5),
+        )
+        .await
+        .unwrap();
+        repo.schedule_retry(id, 2, at(60_000), "file host is down")
+            .await
+            .unwrap();
+
+        let next = repo.next_delivery(&irc("#a")).await.unwrap().unwrap();
+        assert_eq!(
+            next.message(),
+            &ReceivedMessage::Attachment(attachment.clone())
+        );
+
+        let announcement = ReceivedMessage::Readable(attachment.too_large());
+        repo.store_resolved(id, &announcement).await.unwrap();
+        let next = repo.next_delivery(&irc("#a")).await.unwrap().unwrap();
+        assert_eq!(next.message(), &announcement);
+        assert_eq!((next.attempts(), next.next_attempt_at()), (0, at(5)));
+
+        let overwrite = ReceivedMessage::Readable(
+            attachment.uploaded(&UploadUrl::new("https://files.example.org/f/1.mp4").unwrap()),
+        );
+        repo.store_resolved(id, &overwrite).await.unwrap();
+        let next = repo.next_delivery(&irc("#a")).await.unwrap().unwrap();
+        assert_eq!(next.message(), &announcement, "readable messages are final");
     }
 
     #[tokio::test]

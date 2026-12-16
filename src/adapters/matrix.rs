@@ -4,22 +4,27 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::deserialized_responses::TimelineEventKind;
+use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::api::client::session::login;
+use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventContent};
 use matrix_sdk::ruma::events::{
     AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
 };
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedTransactionId, RoomId};
+use matrix_sdk::ruma::{OwnedTransactionId, RoomId, UInt};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::utils::UrlOrQuery;
 use matrix_sdk::{Client, Room, RoomState};
+use serde::Deserialize;
 
-use crate::application::ports::{MessageDecryptor, MessageSender};
+use crate::application::ports::{AttachmentDownloader, MessageDecryptor, MessageSender};
 use crate::config::MatrixConfig;
 use crate::domain::{
-    Channel, EncryptedMessage, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
+    AttachmentDownload, AttachmentFile, AttachmentKind, AttachmentMessage, Channel,
+    EncryptedMessage, FileSize, MatrixAttachment, MatrixEventId, MatrixRoom, Message, MessageBody,
+    MessageId, MessageKind, ReceivedMessage, SenderName,
 };
 
 pub struct MatrixConnection {
@@ -164,7 +169,7 @@ impl MatrixMessageDecryptor {
 
 #[async_trait]
 impl MessageDecryptor for MatrixMessageDecryptor {
-    async fn decrypt(&self, message: &EncryptedMessage) -> anyhow::Result<Option<Message>> {
+    async fn decrypt(&self, message: &EncryptedMessage) -> anyhow::Result<Option<ReceivedMessage>> {
         let room = known_room(&self.client, message.room())?;
         let event = Raw::<OriginalSyncRoomEncryptedEvent>::from_json_string(
             message.event().as_str().to_owned(),
@@ -179,28 +184,136 @@ impl MessageDecryptor for MatrixMessageDecryptor {
         else {
             return Ok(None);
         };
-        Ok(message_content(&event.content.msgtype)
-            .map(|(kind, body)| message.decrypted(kind, body)))
+        Ok(message_content(&event.content.msgtype).map(|content| {
+            content.into_message(
+                message.room().clone(),
+                message.event_id().clone(),
+                message.sender().clone(),
+            )
+        }))
     }
 }
 
-pub fn message_content(msgtype: &MessageType) -> Option<(MessageKind, MessageBody)> {
+pub struct MatrixAttachmentDownloader {
+    client: Client,
+}
+
+impl MatrixAttachmentDownloader {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl AttachmentDownloader for MatrixAttachmentDownloader {
+    async fn download(
+        &self,
+        attachment: &MatrixAttachment,
+        limit: FileSize,
+    ) -> anyhow::Result<AttachmentDownload> {
+        let stored: StoredAttachment = serde_json::from_str(attachment.content())
+            .context("reading stored matrix attachment")?;
+        let info = stored.info.unwrap_or_default();
+        if info
+            .size
+            .is_some_and(|size| FileSize::bytes(size.into()) > limit)
+        {
+            return Ok(AttachmentDownload::TooLarge);
+        }
+
+        let request = MediaRequestParameters {
+            source: stored.source,
+            format: MediaFormat::File,
+        };
+        let data = self
+            .client
+            .media()
+            .get_media_content(&request, false)
+            .await?;
+        let name = stored
+            .filename
+            .filter(|name| !name.trim().is_empty())
+            .or(Some(stored.body).filter(|body| !body.trim().is_empty()))
+            .unwrap_or_else(|| "file".to_owned());
+        let mime_type = info
+            .mimetype
+            .filter(|mime_type| mime_type.contains('/'))
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        Ok(AttachmentDownload::Downloaded(AttachmentFile::new(
+            &name, &mime_type, data,
+        )?))
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredAttachment {
+    body: String,
+    filename: Option<String>,
+    #[serde(flatten)]
+    source: MediaSource,
+    info: Option<StoredAttachmentInfo>,
+}
+
+#[derive(Default, Deserialize)]
+struct StoredAttachmentInfo {
+    mimetype: Option<String>,
+    size: Option<UInt>,
+}
+
+pub enum MatrixContent {
+    Text {
+        kind: MessageKind,
+        body: MessageBody,
+    },
+    Attachment {
+        attachment: MatrixAttachment,
+    },
+}
+
+impl MatrixContent {
+    pub fn into_message(
+        self,
+        room: MatrixRoom,
+        event_id: MatrixEventId,
+        sender: SenderName,
+    ) -> ReceivedMessage {
+        match self {
+            Self::Text { kind, body } => ReceivedMessage::Readable(Message::new(
+                Channel::Matrix(room),
+                Some(event_id),
+                sender,
+                kind,
+                body,
+            )),
+            Self::Attachment { attachment } => ReceivedMessage::Attachment(AttachmentMessage::new(
+                room, event_id, sender, attachment,
+            )),
+        }
+    }
+}
+
+pub fn message_content(msgtype: &MessageType) -> Option<MatrixContent> {
+    let attachment_kind = match msgtype {
+        MessageType::Image(_) => Some(AttachmentKind::Image),
+        MessageType::Video(_) => Some(AttachmentKind::Video),
+        MessageType::Audio(_) => Some(AttachmentKind::Audio),
+        MessageType::File(_) => Some(AttachmentKind::File),
+        _ => None,
+    };
+    if let Some(kind) = attachment_kind {
+        let content = serde_json::to_string(msgtype).ok()?;
+        return Some(MatrixContent::Attachment {
+            attachment: MatrixAttachment::new(kind, &content).ok()?,
+        });
+    }
     let (kind, body) = match msgtype {
         MessageType::Emote(emote) => (MessageKind::Action, emote.body.clone()),
-        msgtype @ (MessageType::Image(_)
-        | MessageType::File(_)
-        | MessageType::Video(_)
-        | MessageType::Audio(_)) => (
-            MessageKind::Normal,
-            format!(
-                "[{}] {}",
-                msgtype.msgtype().trim_start_matches("m."),
-                msgtype.body()
-            ),
-        ),
         msgtype => (MessageKind::Normal, msgtype.body().to_owned()),
     };
-    Some((kind, MessageBody::new(&body).ok()?))
+    Some(MatrixContent::Text {
+        kind,
+        body: MessageBody::new(&body).ok()?,
+    })
 }
 
 fn known_room(client: &Client, room: &MatrixRoom) -> anyhow::Result<Room> {
@@ -208,4 +321,44 @@ fn known_room(client: &Client, room: &MatrixRoom) -> anyhow::Result<Room> {
     client
         .get_room(&room_id)
         .with_context(|| format!("unknown room {room_id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::events::room::ImageInfo;
+    use matrix_sdk::ruma::events::room::message::ImageMessageEventContent;
+    use matrix_sdk::ruma::{owned_mxc_uri, uint};
+
+    use super::*;
+
+    #[test]
+    fn reads_back_the_attachment_it_stored() {
+        let mut info = ImageInfo::new();
+        info.mimetype = Some("image/png".to_owned());
+        info.size = Some(uint!(2048));
+        let mut image = ImageMessageEventContent::plain(
+            "look at this".to_owned(),
+            owned_mxc_uri!("mxc://example.org/abc"),
+        )
+        .info(Some(Box::new(info)));
+        image.filename = Some("cat.png".to_owned());
+
+        let Some(MatrixContent::Attachment { attachment }) =
+            message_content(&MessageType::Image(image))
+        else {
+            panic!("an image is an attachment");
+        };
+        assert_eq!(attachment.kind(), AttachmentKind::Image);
+
+        let stored: StoredAttachment = serde_json::from_str(attachment.content()).unwrap();
+        let info = stored.info.unwrap();
+        assert_eq!(stored.filename.as_deref(), Some("cat.png"));
+        assert_eq!(stored.body, "look at this");
+        assert_eq!(info.mimetype.as_deref(), Some("image/png"));
+        assert_eq!(info.size, Some(uint!(2048)));
+        let MediaSource::Plain(uri) = stored.source else {
+            panic!("the image isn't encrypted");
+        };
+        assert_eq!(uri, owned_mxc_uri!("mxc://example.org/abc"));
+    }
 }

@@ -3,8 +3,9 @@ use async_trait::async_trait;
 use crate::domain::metrics::PendingDestination;
 use crate::domain::time::DateTime;
 use crate::domain::{
-    Channel, Delivery, EncryptedMessage, MatrixRoom, Message, MessageId, Network,
-    PendingDecryption, ReceivedMessage,
+    AttachmentDownload, AttachmentFile, Channel, Delivery, EncryptedMessage, FileSize,
+    MatrixAttachment, MatrixRoom, Message, MessageId, Network, PendingDecryption, ReceivedMessage,
+    UploadUrl,
 };
 use crate::errors::Result;
 
@@ -45,7 +46,7 @@ pub trait MessageRepository: Send + Sync {
 
     async fn due_decryptions(&self, at: DateTime) -> anyhow::Result<Vec<PendingDecryption>>;
 
-    async fn store_decrypted(&self, id: MessageId, message: &Message) -> anyhow::Result<()>;
+    async fn store_resolved(&self, id: MessageId, message: &ReceivedMessage) -> anyhow::Result<()>;
 }
 
 #[async_trait]
@@ -60,7 +61,21 @@ pub trait MessageSender: Send + Sync {
 
 #[async_trait]
 pub trait MessageDecryptor: Send + Sync {
-    async fn decrypt(&self, message: &EncryptedMessage) -> anyhow::Result<Option<Message>>;
+    async fn decrypt(&self, message: &EncryptedMessage) -> anyhow::Result<Option<ReceivedMessage>>;
+}
+
+#[async_trait]
+pub trait AttachmentDownloader: Send + Sync {
+    async fn download(
+        &self,
+        attachment: &MatrixAttachment,
+        limit: FileSize,
+    ) -> anyhow::Result<AttachmentDownload>;
+}
+
+#[async_trait]
+pub trait FileHost: Send + Sync {
+    async fn upload(&self, file: &AttachmentFile) -> anyhow::Result<UploadUrl>;
 }
 
 pub trait DeliveryWaker: Send + Sync {

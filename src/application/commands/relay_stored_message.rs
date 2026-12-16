@@ -4,9 +4,14 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 
-use crate::application::ports::{Clock, MessageRepository, MessageSender};
+use crate::application::ports::{
+    AttachmentDownloader, Clock, FileHost, MessageRepository, MessageSender,
+};
 use crate::domain::time::DateTime;
-use crate::domain::{Channel, Network, ReceivedMessage, RetryPolicy};
+use crate::domain::{
+    ATTACHMENT_SIZE_LIMIT, AttachmentDownload, AttachmentMessage, Channel, Delivery, Message,
+    Network, ReceivedMessage, RetryPolicy,
+};
 
 pub struct RelayStoredMessage {
     pub destination: Channel,
@@ -15,6 +20,7 @@ pub struct RelayStoredMessage {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RelayStoredMessageOutcome {
     Delivered,
+    AttachmentUploaded,
     RetryScheduled { at: DateTime },
     NotDue { at: DateTime },
     WaitingForDecryption,
@@ -24,24 +30,32 @@ pub enum RelayStoredMessageOutcome {
 pub struct RelayStoredMessageHandler {
     repository: Arc<dyn MessageRepository>,
     senders: HashMap<Network, Arc<dyn MessageSender>>,
+    downloader: Arc<dyn AttachmentDownloader>,
+    file_host: Arc<dyn FileHost>,
     clock: Arc<dyn Clock>,
     retry: RetryPolicy,
     send_timeout: Duration,
+    upload_timeout: Duration,
 }
 
 impl RelayStoredMessageHandler {
     pub fn new(
         repository: Arc<dyn MessageRepository>,
         senders: HashMap<Network, Arc<dyn MessageSender>>,
+        downloader: Arc<dyn AttachmentDownloader>,
+        file_host: Arc<dyn FileHost>,
         clock: Arc<dyn Clock>,
         retry: RetryPolicy,
     ) -> Self {
         Self {
             repository,
             senders,
+            downloader,
+            file_host,
             clock,
             retry,
             send_timeout: Duration::from_secs(30),
+            upload_timeout: Duration::from_secs(120),
         }
     }
 
@@ -59,8 +73,14 @@ impl RelayStoredMessageHandler {
         let Some(delivery) = self.repository.next_delivery(&destination).await? else {
             return Ok(RelayStoredMessageOutcome::NothingPending);
         };
-        let ReceivedMessage::Readable(message) = delivery.message() else {
-            return Ok(RelayStoredMessageOutcome::WaitingForDecryption);
+        let message = match delivery.message() {
+            ReceivedMessage::Readable(message) => message,
+            ReceivedMessage::Encrypted(_) => {
+                return Ok(RelayStoredMessageOutcome::WaitingForDecryption);
+            }
+            ReceivedMessage::Attachment(attachment) => {
+                return self.upload(&delivery, attachment).await;
+            }
         };
         let now = self.clock.now();
         if delivery.next_attempt_at() > now {
@@ -75,16 +95,67 @@ impl RelayStoredMessageHandler {
         )
         .await
         .unwrap_or_else(|_| Err(anyhow!("timed out")));
-        let error = match sent {
+        match sent {
             Ok(()) => {
                 self.repository.mark_delivered(delivery.id(), now).await?;
-                return Ok(RelayStoredMessageOutcome::Delivered);
+                Ok(RelayStoredMessageOutcome::Delivered)
             }
-            Err(error) => format!("{error:#}"),
-        };
+            Err(error) => self.retry_later(&delivery, now, format!("{error:#}")).await,
+        }
+    }
 
+    async fn upload(
+        &self,
+        delivery: &Delivery,
+        attachment: &AttachmentMessage,
+    ) -> anyhow::Result<RelayStoredMessageOutcome> {
+        let now = self.clock.now();
+        if delivery.next_attempt_at() > now {
+            return Ok(RelayStoredMessageOutcome::NotDue {
+                at: delivery.next_attempt_at(),
+            });
+        }
+
+        let uploaded = tokio::time::timeout(self.upload_timeout, self.announcement(attachment))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("timed out")));
+        match uploaded {
+            Ok(message) => {
+                self.repository
+                    .store_resolved(delivery.id(), &ReceivedMessage::Readable(message))
+                    .await?;
+                Ok(RelayStoredMessageOutcome::AttachmentUploaded)
+            }
+            Err(error) => {
+                self.retry_later(delivery, now, format!("uploading attachment: {error:#}"))
+                    .await
+            }
+        }
+    }
+
+    async fn announcement(&self, attachment: &AttachmentMessage) -> anyhow::Result<Message> {
+        let download = self
+            .downloader
+            .download(attachment.attachment(), ATTACHMENT_SIZE_LIMIT)
+            .await?;
+        let file = match download {
+            AttachmentDownload::Downloaded(file) if file.size() <= ATTACHMENT_SIZE_LIMIT => file,
+            AttachmentDownload::Downloaded(_) | AttachmentDownload::TooLarge => {
+                return Ok(attachment.too_large());
+            }
+        };
+        let url = self.file_host.upload(&file).await?;
+        Ok(attachment.uploaded(&url))
+    }
+
+    async fn retry_later(
+        &self,
+        delivery: &Delivery,
+        now: DateTime,
+        error: String,
+    ) -> anyhow::Result<RelayStoredMessageOutcome> {
         let attempts = delivery.attempts() + 1;
-        tracing::warn!(%destination, attempts, %error, "delivery failed, will retry");
+        tracing::warn!(destination = %delivery.destination(), attempts, %error, "delivery failed, will retry");
         let at = now + self.retry.delay_after(attempts);
         self.repository
             .schedule_retry(delivery.id(), attempts, at, &error)
@@ -102,9 +173,9 @@ mod tests {
     use super::*;
     use crate::application::ports::StoreOutcome;
     use crate::domain::{
-        Delivery, EncryptedMatrixEvent, EncryptedMessage, IrcChannel, IrcChannelName,
-        IrcNetworkName, MatrixEventId, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
-        PendingDecryption, SenderName,
+        AttachmentFile, AttachmentKind, EncryptedMatrixEvent, EncryptedMessage, FileSize,
+        IrcChannel, IrcChannelName, IrcNetworkName, MatrixAttachment, MatrixEventId, MatrixRoom,
+        MessageBody, MessageId, MessageKind, PendingDecryption, SenderName, UploadUrl,
     };
     use uuid::Uuid;
 
@@ -178,8 +249,59 @@ mod tests {
             unimplemented!()
         }
 
-        async fn store_decrypted(&self, _: MessageId, _: &Message) -> anyhow::Result<()> {
-            unimplemented!()
+        async fn store_resolved(
+            &self,
+            id: MessageId,
+            message: &ReceivedMessage,
+        ) -> anyhow::Result<()> {
+            for d in self.pending.lock().unwrap().iter_mut() {
+                if d.id() == id {
+                    *d = Delivery::new(
+                        id,
+                        message.clone(),
+                        d.destination().clone(),
+                        0,
+                        DateTime::from_unix_millis(0).unwrap(),
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeDownloader {
+        too_large: bool,
+    }
+
+    #[async_trait]
+    impl AttachmentDownloader for FakeDownloader {
+        async fn download(
+            &self,
+            _: &MatrixAttachment,
+            _: FileSize,
+        ) -> anyhow::Result<AttachmentDownload> {
+            if self.too_large {
+                return Ok(AttachmentDownload::TooLarge);
+            }
+            Ok(AttachmentDownload::Downloaded(
+                AttachmentFile::new("cat.jpg", "image/jpeg", vec![1, 2, 3]).unwrap(),
+            ))
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeFileHost {
+        broken: bool,
+    }
+
+    #[async_trait]
+    impl FileHost for FakeFileHost {
+        async fn upload(&self, file: &AttachmentFile) -> anyhow::Result<UploadUrl> {
+            if self.broken {
+                anyhow::bail!("broken");
+            }
+            Ok(UploadUrl::new(&format!("https://files.example.org/f/{}", file.name())).unwrap())
         }
     }
 
@@ -252,13 +374,44 @@ mod tests {
         )
     }
 
+    fn attachment(n: u128) -> Delivery {
+        Delivery::new(
+            id(n),
+            ReceivedMessage::Attachment(AttachmentMessage::new(
+                MatrixRoom::new("!room").unwrap(),
+                MatrixEventId::new(&format!("${n}")).unwrap(),
+                SenderName::new("alice").unwrap(),
+                MatrixAttachment::new(AttachmentKind::Image, "{}").unwrap(),
+            )),
+            destination(),
+            0,
+            DateTime::from_unix_millis(0).unwrap(),
+        )
+    }
+
     fn handler(
         repository: Arc<FakeRepository>,
         sender: Arc<FakeSender>,
     ) -> RelayStoredMessageHandler {
+        handler_with_files(
+            repository,
+            sender,
+            FakeDownloader::default(),
+            FakeFileHost::default(),
+        )
+    }
+
+    fn handler_with_files(
+        repository: Arc<FakeRepository>,
+        sender: Arc<FakeSender>,
+        downloader: FakeDownloader,
+        file_host: FakeFileHost,
+    ) -> RelayStoredMessageHandler {
         RelayStoredMessageHandler::new(
             repository,
             HashMap::from([(destination().network(), sender as Arc<dyn MessageSender>)]),
+            Arc::new(downloader),
+            Arc::new(file_host),
             Arc::new(FixedClock {
                 now: DateTime::from_unix_millis(1_000).unwrap(),
             }),
@@ -365,6 +518,88 @@ mod tests {
         assert!(sender.sent.lock().unwrap().is_empty());
         let pending = repository.pending.lock().unwrap();
         assert_eq!((pending[0].id(), pending[0].attempts()), (id(1), 0));
+        assert_eq!(pending[1].attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn uploads_attachment_and_relays_its_link_before_later_messages() {
+        let repository = Arc::new(FakeRepository::default());
+        *repository.pending.lock().unwrap() = vec![attachment(1), delivery(2, 0)];
+        let sender = Arc::new(FakeSender::default());
+        let handler = handler(repository.clone(), sender.clone());
+
+        assert_eq!(
+            handler.handle(command()).await.unwrap(),
+            RelayStoredMessageOutcome::AttachmentUploaded
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                handler.handle(command()).await.unwrap(),
+                RelayStoredMessageOutcome::Delivered
+            );
+        }
+        assert_eq!(
+            *sender.sent.lock().unwrap(),
+            vec![
+                "* alice posted an image: https://files.example.org/f/cat.jpg",
+                "<alice> message 2"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn says_the_attachment_is_too_large_instead_of_uploading_it() {
+        let repository = Arc::new(FakeRepository::default());
+        *repository.pending.lock().unwrap() = vec![attachment(1)];
+        let sender = Arc::new(FakeSender::default());
+        let handler = handler_with_files(
+            repository.clone(),
+            sender.clone(),
+            FakeDownloader { too_large: true },
+            FakeFileHost { broken: true },
+        );
+
+        assert_eq!(
+            handler.handle(command()).await.unwrap(),
+            RelayStoredMessageOutcome::AttachmentUploaded
+        );
+        assert_eq!(
+            handler.handle(command()).await.unwrap(),
+            RelayStoredMessageOutcome::Delivered
+        );
+        assert_eq!(
+            *sender.sent.lock().unwrap(),
+            vec!["* alice posted an image larger than 10 MB"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_upload_holds_back_later_messages_until_retry_is_due() {
+        let repository = Arc::new(FakeRepository::default());
+        *repository.pending.lock().unwrap() = vec![attachment(1), delivery(2, 0)];
+        let sender = Arc::new(FakeSender::default());
+        let handler = handler_with_files(
+            repository.clone(),
+            sender.clone(),
+            FakeDownloader::default(),
+            FakeFileHost { broken: true },
+        );
+
+        assert_eq!(
+            handler.handle(command()).await.unwrap(),
+            RelayStoredMessageOutcome::RetryScheduled {
+                at: DateTime::from_unix_millis(2_000).unwrap()
+            }
+        );
+        assert_eq!(
+            handler.handle(command()).await.unwrap(),
+            RelayStoredMessageOutcome::NotDue {
+                at: DateTime::from_unix_millis(2_000).unwrap()
+            }
+        );
+        assert!(sender.sent.lock().unwrap().is_empty());
+        let pending = repository.pending.lock().unwrap();
+        assert_eq!((pending[0].id(), pending[0].attempts()), (id(1), 1));
         assert_eq!(pending[1].attempts(), 0);
     }
 }

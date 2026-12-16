@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::application::ports::{
     Clock, ConnectionHealth, DeliveryWaker, MessageDecryptor, MessageRepository,
 };
-use crate::domain::{MatrixRoom, Message, Network, PendingDecryption, RetryPolicy};
+use crate::domain::{MatrixRoom, Network, PendingDecryption, ReceivedMessage, RetryPolicy};
 
 const MAX_ATTEMPTS: u32 = 6;
 
@@ -69,12 +69,12 @@ impl DecryptStoredMessagesHandler {
     async fn resolve(
         &self,
         pending: &PendingDecryption,
-        decrypted: Option<Message>,
+        decrypted: Option<ReceivedMessage>,
     ) -> anyhow::Result<()> {
         match decrypted {
             Some(message) => {
                 self.repository
-                    .store_decrypted(pending.id(), &message)
+                    .store_resolved(pending.id(), &message)
                     .await?
             }
             None => {
@@ -103,7 +103,10 @@ impl DecryptStoredMessagesHandler {
                 "giving up on decrypting stored message: {error:#}"
             );
             return self
-                .resolve(pending, Some(pending.message().undecryptable()))
+                .resolve(
+                    pending,
+                    Some(ReceivedMessage::Readable(pending.message().undecryptable())),
+                )
                 .await;
         }
         tracing::debug!(
@@ -202,7 +205,14 @@ mod tests {
             Ok(self.pending.lock().unwrap().clone())
         }
 
-        async fn store_decrypted(&self, id: MessageId, message: &Message) -> anyhow::Result<()> {
+        async fn store_resolved(
+            &self,
+            id: MessageId,
+            message: &ReceivedMessage,
+        ) -> anyhow::Result<()> {
+            let ReceivedMessage::Readable(message) = message else {
+                anyhow::bail!("not readable");
+            };
             self.decrypted
                 .lock()
                 .unwrap()
@@ -215,13 +225,16 @@ mod tests {
 
     #[async_trait]
     impl MessageDecryptor for FakeDecryptor {
-        async fn decrypt(&self, message: &EncryptedMessage) -> anyhow::Result<Option<Message>> {
+        async fn decrypt(
+            &self,
+            message: &EncryptedMessage,
+        ) -> anyhow::Result<Option<ReceivedMessage>> {
             match message.event().as_str() {
                 "missing key" => anyhow::bail!("missing room key"),
                 "reaction" => Ok(None),
-                text => Ok(Some(
+                text => Ok(Some(ReceivedMessage::Readable(
                     message.decrypted(MessageKind::Normal, MessageBody::new(text).unwrap()),
-                )),
+                ))),
             }
         }
     }

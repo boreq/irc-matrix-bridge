@@ -9,6 +9,7 @@ pub struct Config {
     matrix: MatrixConfig,
     irc_networks: Vec<IrcNetworkConfig>,
     bridges: Bridges,
+    file_host: String,
     debug: bool,
     metrics_listen: Option<SocketAddr>,
 }
@@ -19,6 +20,7 @@ impl Config {
         matrix: MatrixConfig,
         irc_networks: Vec<IrcNetworkConfig>,
         bridges: Bridges,
+        file_host: String,
         debug: bool,
         metrics_listen: Option<SocketAddr>,
     ) -> anyhow::Result<Self> {
@@ -35,6 +37,7 @@ impl Config {
             matrix,
             irc_networks,
             bridges,
+            file_host,
             debug,
             metrics_listen,
         })
@@ -54,6 +57,10 @@ impl Config {
 
     pub fn bridges(&self) -> &Bridges {
         &self.bridges
+    }
+
+    pub fn file_host(&self) -> &str {
+        &self.file_host
     }
 
     pub fn metrics_listen(&self) -> Option<SocketAddr> {

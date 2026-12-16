@@ -86,6 +86,7 @@ async fn relay_destination(
             .await?;
         match outcome {
             RelayStoredMessageOutcome::Delivered => *delivered += 1,
+            RelayStoredMessageOutcome::AttachmentUploaded => {}
             RelayStoredMessageOutcome::WaitingForDecryption
             | RelayStoredMessageOutcome::NothingPending => return Ok(None),
             RelayStoredMessageOutcome::RetryScheduled { at }
@@ -103,10 +104,13 @@ mod tests {
 
     use super::*;
     use crate::adapters::sqlite::SqliteMessageRepository;
-    use crate::application::ports::{MessageRepository, MessageSender};
+    use crate::application::ports::{
+        AttachmentDownloader, FileHost, MessageRepository, MessageSender,
+    };
     use crate::domain::{
-        Channel, IrcChannel, IrcChannelName, IrcNetworkName, MatrixRoom, Message, MessageBody,
-        MessageId, MessageKind, ReceivedMessage, RetryPolicy, SenderName,
+        AttachmentDownload, AttachmentFile, Channel, FileSize, IrcChannel, IrcChannelName,
+        IrcNetworkName, MatrixAttachment, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
+        ReceivedMessage, RetryPolicy, SenderName, UploadUrl,
     };
 
     struct FakeSender {
@@ -127,6 +131,26 @@ mod tests {
             }
             self.sent.lock().unwrap().push(destination.clone());
             Ok(())
+        }
+    }
+
+    struct NoAttachments;
+
+    #[async_trait]
+    impl AttachmentDownloader for NoAttachments {
+        async fn download(
+            &self,
+            _: &MatrixAttachment,
+            _: FileSize,
+        ) -> anyhow::Result<AttachmentDownload> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl FileHost for NoAttachments {
+        async fn upload(&self, _: &AttachmentFile) -> anyhow::Result<UploadUrl> {
+            unimplemented!()
         }
     }
 
@@ -180,6 +204,8 @@ mod tests {
         let relay_stored_message = RelayStoredMessageHandler::new(
             repository,
             HashMap::from([(network.clone(), sender.clone() as Arc<dyn MessageSender>)]),
+            Arc::new(NoAttachments),
+            Arc::new(NoAttachments),
             Arc::new(FixedClock {
                 now: DateTime::from_unix_millis(1_000).unwrap(),
             }),
@@ -236,6 +262,8 @@ mod tests {
         let relay_stored_message = RelayStoredMessageHandler::new(
             repository,
             HashMap::from([(network.clone(), sender.clone() as Arc<dyn MessageSender>)]),
+            Arc::new(NoAttachments),
+            Arc::new(NoAttachments),
             Arc::new(FixedClock {
                 now: DateTime::from_unix_millis(1_000).unwrap(),
             }),

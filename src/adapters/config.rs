@@ -40,6 +40,8 @@ struct TomlConfig {
     irc: BTreeMap<String, TomlIrcNetwork>,
     #[serde(default, rename = "bridge")]
     bridges: Vec<TomlBridge>,
+    #[serde(default = "default_file_host")]
+    file_host: String,
     #[serde(default)]
     debug: bool,
     metrics_listen: Option<SocketAddr>,
@@ -62,10 +64,15 @@ impl TomlConfig {
             self.matrix.into_config(),
             irc_networks,
             Bridges::new(bridges)?,
+            self.file_host,
             self.debug,
             self.metrics_listen,
         )
     }
+}
+
+fn default_file_host() -> String {
+    "https://nya.0x46.net".to_owned()
 }
 
 #[derive(Deserialize)]
@@ -195,6 +202,7 @@ irc = { network = "network", channel = "#channel" }
         let config = parse(CONFIG).unwrap();
 
         assert_eq!(config.metrics_listen(), None);
+        assert_eq!(config.file_host(), "https://nya.0x46.net");
         assert_eq!(config.matrix().device_name(), "irc-bridge");
         let irc = &config.irc_networks()[0];
         assert_eq!(irc.name(), &IrcNetworkName::new("network"));

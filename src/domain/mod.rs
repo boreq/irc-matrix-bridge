@@ -264,6 +264,7 @@ impl RetryPolicy {
 pub enum ReceivedMessage {
     Readable(Message),
     Encrypted(EncryptedMessage),
+    Attachment(AttachmentMessage),
 }
 
 impl ReceivedMessage {
@@ -271,6 +272,7 @@ impl ReceivedMessage {
         match self {
             Self::Readable(message) => message.source.clone(),
             Self::Encrypted(message) => Channel::Matrix(message.room.clone()),
+            Self::Attachment(message) => Channel::Matrix(message.room.clone()),
         }
     }
 
@@ -278,6 +280,7 @@ impl ReceivedMessage {
         match self {
             Self::Readable(message) => message.matrix_event_id.as_ref(),
             Self::Encrypted(message) => Some(&message.event_id),
+            Self::Attachment(message) => Some(&message.event_id),
         }
     }
 
@@ -285,6 +288,7 @@ impl ReceivedMessage {
         match self {
             Self::Readable(message) => &message.sender,
             Self::Encrypted(message) => &message.sender,
+            Self::Attachment(message) => &message.sender,
         }
     }
 }
@@ -456,6 +460,212 @@ impl EncryptedMatrixEvent {
 
     pub fn as_str(&self) -> &str {
         &self.json
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentMessage {
+    room: MatrixRoom,
+    event_id: MatrixEventId,
+    sender: SenderName,
+    attachment: MatrixAttachment,
+}
+
+impl AttachmentMessage {
+    pub fn new(
+        room: MatrixRoom,
+        event_id: MatrixEventId,
+        sender: SenderName,
+        attachment: MatrixAttachment,
+    ) -> Self {
+        Self {
+            room,
+            event_id,
+            sender,
+            attachment,
+        }
+    }
+
+    pub fn room(&self) -> &MatrixRoom {
+        &self.room
+    }
+
+    pub fn event_id(&self) -> &MatrixEventId {
+        &self.event_id
+    }
+
+    pub fn sender(&self) -> &SenderName {
+        &self.sender
+    }
+
+    pub fn attachment(&self) -> &MatrixAttachment {
+        &self.attachment
+    }
+
+    pub fn uploaded(&self, url: &UploadUrl) -> Message {
+        self.announce(format!("posted {}: {url}", self.attachment.kind.noun()))
+    }
+
+    pub fn too_large(&self) -> Message {
+        self.announce(format!(
+            "posted {} larger than {ATTACHMENT_SIZE_LIMIT}",
+            self.attachment.kind.noun()
+        ))
+    }
+
+    fn announce(&self, text: String) -> Message {
+        Message::new(
+            Channel::Matrix(self.room.clone()),
+            Some(self.event_id.clone()),
+            self.sender.clone(),
+            MessageKind::Action,
+            MessageBody { text },
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatrixAttachment {
+    kind: AttachmentKind,
+    content: String,
+}
+
+impl MatrixAttachment {
+    pub fn new(kind: AttachmentKind, content: &str) -> Result<Self> {
+        if content.trim().is_empty() {
+            return Err(Error::Unknown(anyhow!("matrix attachment is empty")));
+        }
+        Ok(Self {
+            kind,
+            content: content.to_owned(),
+        })
+    }
+
+    pub fn kind(&self) -> AttachmentKind {
+        self.kind
+    }
+
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Video,
+    Audio,
+    File,
+}
+
+impl AttachmentKind {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Image => "an image",
+            Self::Video => "a video",
+            Self::Audio => "an audio file",
+            Self::File => "a file",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentDownload {
+    Downloaded(AttachmentFile),
+    TooLarge,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentFile {
+    name: String,
+    mime_type: String,
+    data: Vec<u8>,
+}
+
+impl AttachmentFile {
+    pub fn new(name: &str, mime_type: &str, data: Vec<u8>) -> Result<Self> {
+        if name.trim().is_empty() {
+            return Err(Error::Unknown(anyhow!("attachment file name is empty")));
+        }
+        if !mime_type.contains('/') {
+            return Err(Error::Unknown(anyhow!(
+                "attachment mime type `{mime_type}` is invalid"
+            )));
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            mime_type: mime_type.to_owned(),
+            data,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn size(&self) -> FileSize {
+        FileSize::bytes(self.data.len() as u64)
+    }
+}
+
+pub const ATTACHMENT_SIZE_LIMIT: FileSize = FileSize::megabytes(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FileSize {
+    bytes: u64,
+}
+
+impl FileSize {
+    pub const fn bytes(bytes: u64) -> Self {
+        Self { bytes }
+    }
+
+    pub const fn megabytes(megabytes: u64) -> Self {
+        Self::bytes(megabytes * 1024 * 1024)
+    }
+
+    pub fn as_bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl fmt::Display for FileSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} MB", self.bytes / (1024 * 1024))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadUrl {
+    url: String,
+}
+
+impl UploadUrl {
+    pub fn new(url: &str) -> Result<Self> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(Error::Unknown(anyhow!("upload url `{url}` isn't http")));
+        }
+        Ok(Self {
+            url: url.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.url
+    }
+}
+
+impl fmt::Display for UploadUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.url)
     }
 }
 
@@ -762,6 +972,41 @@ mod tests {
     fn prepends_sender_nick() {
         assert_eq!(message(MessageKind::Normal).relay_text(), "<alice> hello");
         assert_eq!(message(MessageKind::Action).relay_text(), "* alice hello");
+    }
+
+    #[test]
+    fn announces_uploaded_and_too_large_attachments() {
+        let attachment = |kind| {
+            AttachmentMessage::new(
+                MatrixRoom::new("!room").unwrap(),
+                MatrixEventId::new("$event").unwrap(),
+                SenderName::new("alice").unwrap(),
+                MatrixAttachment::new(kind, "{}").unwrap(),
+            )
+        };
+        let url = UploadUrl::new("https://nya.example.org/f/abc.jpg").unwrap();
+
+        assert_eq!(
+            attachment(AttachmentKind::Image)
+                .uploaded(&url)
+                .relay_text(),
+            "* alice posted an image: https://nya.example.org/f/abc.jpg"
+        );
+        assert_eq!(
+            attachment(AttachmentKind::Video).too_large().relay_text(),
+            "* alice posted a video larger than 10 MB"
+        );
+        assert_eq!(
+            attachment(AttachmentKind::Audio)
+                .uploaded(&url)
+                .relay_text(),
+            "* alice posted an audio file: https://nya.example.org/f/abc.jpg"
+        );
+        assert_eq!(
+            attachment(AttachmentKind::File).too_large().relay_text(),
+            "* alice posted a file larger than 10 MB"
+        );
+        assert_eq!(ATTACHMENT_SIZE_LIMIT.as_bytes(), 10 * 1024 * 1024);
     }
 
     #[test]

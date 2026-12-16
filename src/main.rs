@@ -13,7 +13,10 @@ use irc_bridge::adapters::clock::SystemClock;
 use irc_bridge::adapters::config::TomlConfigLoader;
 use irc_bridge::adapters::connection_health::InMemoryConnectionHealth;
 use irc_bridge::adapters::irc::IrcMessageSender;
-use irc_bridge::adapters::matrix::{MatrixMessageDecryptor, MatrixMessageSender};
+use irc_bridge::adapters::matrix::{
+    MatrixAttachmentDownloader, MatrixMessageDecryptor, MatrixMessageSender,
+};
+use irc_bridge::adapters::nya::NyaFileHost;
 use irc_bridge::adapters::sqlite::SqliteMessageRepository;
 use irc_bridge::adapters::waker::NotifyWaker;
 use irc_bridge::application::commands::decrypt_stored_messages::DecryptStoredMessagesHandler;
@@ -120,6 +123,8 @@ async fn main() -> anyhow::Result<()> {
     let relay_stored_message = Arc::new(RelayStoredMessageHandler::new(
         repository,
         senders,
+        Arc::new(MatrixAttachmentDownloader::new(matrix.client.clone())),
+        Arc::new(NyaFileHost::new(config.file_host())?),
         clock.clone(),
         RetryPolicy::default(),
     ));

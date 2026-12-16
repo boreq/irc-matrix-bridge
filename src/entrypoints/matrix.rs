@@ -229,19 +229,12 @@ async fn on_room_message(
     room: Room,
     handler: &StoreReceivedMessageHandler,
 ) {
-    let Some((kind, body)) = message_content(&event.content.msgtype) else {
+    let Some(content) = message_content(&event.content.msgtype) else {
         return;
     };
     let sender = sender_name(&room, &event.sender).await;
-    let message = origin(&room, &event.event_id).and_then(|(source, event_id)| {
-        Ok(ReceivedMessage::Readable(Message::new(
-            Channel::Matrix(source),
-            Some(event_id),
-            sender?,
-            kind,
-            body,
-        )))
-    });
+    let message = origin(&room, &event.event_id)
+        .and_then(|(source, event_id)| Ok(content.into_message(source, event_id, sender?)));
     store(message, &room, handler).await;
 }
 

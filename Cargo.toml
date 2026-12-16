@@ -13,6 +13,7 @@ irc = { version = "1.1", default-features = false, features = ["tls-rust", "ctcp
 matrix-sdk = "0.19.1"
 pem = "4.0.0"
 rcgen = "0.14.10"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "multipart"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
