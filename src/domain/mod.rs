@@ -322,8 +322,8 @@ impl Message {
         change: MembershipChange,
     ) -> Self {
         let text = match change {
-            MembershipChange::Joined => "joined the room",
-            MembershipChange::Left => "left the room",
+            MembershipChange::Joined => "joined the matrix room",
+            MembershipChange::Left => "left the matrix room",
         };
         Self::new(
             source,
@@ -764,7 +764,7 @@ mod tests {
             Message::membership_changed(
                 matrix("!room"),
                 None,
-                SenderName::new("alice").unwrap(),
+                SenderName::new("@alice:example.org").unwrap(),
                 change,
             )
             .relay_text()
@@ -772,9 +772,12 @@ mod tests {
 
         assert_eq!(
             announce(MembershipChange::Joined),
-            "* alice joined the room"
+            "* @alice:example.org joined the matrix room"
         );
-        assert_eq!(announce(MembershipChange::Left), "* alice left the room");
+        assert_eq!(
+            announce(MembershipChange::Left),
+            "* @alice:example.org left the matrix room"
+        );
     }
 
     #[test]

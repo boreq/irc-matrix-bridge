@@ -268,26 +268,18 @@ async fn on_membership_change(
     room: Room,
     handler: &StoreReceivedMessageHandler,
 ) {
-    let (change, displayname) = match event.membership_change() {
-        MatrixMembershipChange::Joined | MatrixMembershipChange::InvitationAccepted => (
-            MembershipChange::Joined,
-            event.content.displayname.as_deref(),
-        ),
-        MatrixMembershipChange::Left => (
-            MembershipChange::Left,
-            event
-                .prev_content()
-                .and_then(|content| content.displayname.as_deref()),
-        ),
+    let change = match event.membership_change() {
+        MatrixMembershipChange::Joined | MatrixMembershipChange::InvitationAccepted => {
+            MembershipChange::Joined
+        }
+        MatrixMembershipChange::Left => MembershipChange::Left,
         _ => return,
     };
-    let name = displayname.unwrap_or(event.state_key.localpart());
-    let sender = SenderName::new(name).or_else(|_| SenderName::new(event.state_key.as_str()));
     let message = origin(&room, &event.event_id).and_then(|(source, event_id)| {
         Ok(ReceivedMessage::Readable(Message::membership_changed(
             Channel::Matrix(source),
             Some(event_id),
-            sender?,
+            SenderName::new(event.state_key.as_str())?,
             change,
         )))
     });
