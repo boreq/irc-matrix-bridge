@@ -124,7 +124,7 @@ impl fmt::Display for BridgeName {
 #[derive(Clone, Debug)]
 pub struct Delivery {
     id: MessageId,
-    message: Message,
+    message: ReceivedMessage,
     destination: Channel,
     attempts: u32,
     next_attempt_at: DateTime,
@@ -133,7 +133,7 @@ pub struct Delivery {
 impl Delivery {
     pub fn new(
         id: MessageId,
-        message: Message,
+        message: ReceivedMessage,
         destination: Channel,
         attempts: u32,
         next_attempt_at: DateTime,
@@ -151,7 +151,7 @@ impl Delivery {
         self.id
     }
 
-    pub fn message(&self) -> &Message {
+    pub fn message(&self) -> &ReceivedMessage {
         &self.message
     }
 
@@ -165,6 +165,46 @@ impl Delivery {
 
     pub fn next_attempt_at(&self) -> DateTime {
         self.next_attempt_at
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingDecryption {
+    id: MessageId,
+    message: EncryptedMessage,
+    destination: Channel,
+    attempts: u32,
+}
+
+impl PendingDecryption {
+    pub fn new(
+        id: MessageId,
+        message: EncryptedMessage,
+        destination: Channel,
+        attempts: u32,
+    ) -> Self {
+        Self {
+            id,
+            message,
+            destination,
+            attempts,
+        }
+    }
+
+    pub fn id(&self) -> MessageId {
+        self.id
+    }
+
+    pub fn message(&self) -> &EncryptedMessage {
+        &self.message
+    }
+
+    pub fn destination(&self) -> &Channel {
+        &self.destination
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempts
     }
 }
 
@@ -221,10 +261,39 @@ impl RetryPolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceivedMessage {
+    Readable(Message),
+    Encrypted(EncryptedMessage),
+}
+
+impl ReceivedMessage {
+    pub fn source(&self) -> Channel {
+        match self {
+            Self::Readable(message) => message.source.clone(),
+            Self::Encrypted(message) => Channel::Matrix(message.room.clone()),
+        }
+    }
+
+    pub fn matrix_event_id(&self) -> Option<&MatrixEventId> {
+        match self {
+            Self::Readable(message) => message.matrix_event_id.as_ref(),
+            Self::Encrypted(message) => Some(&message.event_id),
+        }
+    }
+
+    pub fn sender(&self) -> &SenderName {
+        match self {
+            Self::Readable(message) => &message.sender,
+            Self::Encrypted(message) => &message.sender,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     source: Channel,
     matrix_event_id: Option<MatrixEventId>,
-    sender: String,
+    sender: SenderName,
     kind: MessageKind,
     body: MessageBody,
 }
@@ -233,7 +302,7 @@ impl Message {
     pub fn new(
         source: Channel,
         matrix_event_id: Option<MatrixEventId>,
-        sender: String,
+        sender: SenderName,
         kind: MessageKind,
         body: MessageBody,
     ) -> Self {
@@ -254,7 +323,7 @@ impl Message {
         self.matrix_event_id.as_ref()
     }
 
-    pub fn sender(&self) -> &str {
+    pub fn sender(&self) -> &SenderName {
         &self.sender
     }
 
@@ -275,6 +344,85 @@ impl Message {
 
     pub fn relay_text(&self) -> String {
         self.relay_line(self.body.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncryptedMessage {
+    room: MatrixRoom,
+    event_id: MatrixEventId,
+    sender: SenderName,
+    event: EncryptedMatrixEvent,
+}
+
+impl EncryptedMessage {
+    pub fn new(
+        room: MatrixRoom,
+        event_id: MatrixEventId,
+        sender: SenderName,
+        event: EncryptedMatrixEvent,
+    ) -> Self {
+        Self {
+            room,
+            event_id,
+            sender,
+            event,
+        }
+    }
+
+    pub fn room(&self) -> &MatrixRoom {
+        &self.room
+    }
+
+    pub fn event_id(&self) -> &MatrixEventId {
+        &self.event_id
+    }
+
+    pub fn sender(&self) -> &SenderName {
+        &self.sender
+    }
+
+    pub fn event(&self) -> &EncryptedMatrixEvent {
+        &self.event
+    }
+
+    pub fn decrypted(&self, kind: MessageKind, body: MessageBody) -> Message {
+        Message::new(
+            Channel::Matrix(self.room.clone()),
+            Some(self.event_id.clone()),
+            self.sender.clone(),
+            kind,
+            body,
+        )
+    }
+
+    pub fn undecryptable(&self) -> Message {
+        self.decrypted(
+            MessageKind::Normal,
+            MessageBody {
+                text: "[unable to decrypt]".to_owned(),
+            },
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncryptedMatrixEvent {
+    json: String,
+}
+
+impl EncryptedMatrixEvent {
+    pub fn new(json: &str) -> Result<Self> {
+        if json.trim().is_empty() {
+            return Err(Error::Unknown(anyhow!("encrypted matrix event is empty")));
+        }
+        Ok(Self {
+            json: json.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.json
     }
 }
 
@@ -300,6 +448,32 @@ impl MatrixEventId {
 
     pub fn as_str(&self) -> &str {
         &self.id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SenderName {
+    name: String,
+}
+
+impl SenderName {
+    pub fn new(name: &str) -> Result<Self> {
+        if name.trim().is_empty() {
+            return Err(Error::Unknown(anyhow!("sender name is empty")));
+        }
+        Ok(Self {
+            name: name.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for SenderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
     }
 }
 
@@ -492,7 +666,7 @@ mod tests {
         Message::new(
             irc("#channel"),
             None,
-            "alice".into(),
+            SenderName::new("alice").unwrap(),
             kind,
             MessageBody::new("hello").unwrap(),
         )
@@ -555,6 +729,45 @@ mod tests {
     fn prepends_sender_nick() {
         assert_eq!(message(MessageKind::Normal).relay_text(), "<alice> hello");
         assert_eq!(message(MessageKind::Action).relay_text(), "* alice hello");
+    }
+
+    #[test]
+    fn decrypted_message_keeps_where_and_who_it_came_from() {
+        let encrypted = EncryptedMessage::new(
+            MatrixRoom::new("!room").unwrap(),
+            MatrixEventId::new("$event").unwrap(),
+            SenderName::new("alice").unwrap(),
+            EncryptedMatrixEvent::new("{}").unwrap(),
+        );
+        let received = ReceivedMessage::Encrypted(encrypted.clone());
+
+        let decrypted =
+            encrypted.decrypted(MessageKind::Action, MessageBody::new("waves").unwrap());
+
+        assert_eq!(decrypted.source(), &received.source());
+        assert_eq!(decrypted.matrix_event_id(), received.matrix_event_id());
+        assert_eq!(decrypted.sender(), received.sender());
+        assert_eq!(decrypted.relay_text(), "* alice waves");
+        assert_eq!(
+            encrypted.undecryptable().relay_text(),
+            "<alice> [unable to decrypt]"
+        );
+    }
+
+    #[test]
+    fn sender_name_must_not_be_blank() {
+        let cases = [("alice", true), ("", false), (" \n", false)];
+        for (name, valid) in cases {
+            assert_eq!(SenderName::new(name).is_ok(), valid, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn encrypted_matrix_event_must_not_be_blank() {
+        let cases = [("{}", true), ("", false), (" \n", false)];
+        for (json, valid) in cases {
+            assert_eq!(EncryptedMatrixEvent::new(json).is_ok(), valid, "{json:?}");
+        }
     }
 
     #[test]

@@ -3,16 +3,24 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::deserialized_responses::TimelineEventKind;
 use matrix_sdk::ruma::api::client::session::login;
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventContent};
+use matrix_sdk::ruma::events::{
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedTransactionId, RoomId};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::utils::UrlOrQuery;
-use matrix_sdk::{Client, RoomState};
+use matrix_sdk::{Client, Room, RoomState};
 
-use crate::application::ports::MessageSender;
+use crate::application::ports::{MessageDecryptor, MessageSender};
 use crate::config::MatrixConfig;
-use crate::domain::{Channel, Delivery};
+use crate::domain::{
+    Channel, EncryptedMessage, MatrixRoom, Message, MessageBody, MessageId, MessageKind,
+};
 
 pub struct MatrixConnection {
     pub client: Client,
@@ -122,24 +130,82 @@ impl MatrixMessageSender {
 
 #[async_trait]
 impl MessageSender for MatrixMessageSender {
-    async fn send(&self, delivery: &Delivery) -> anyhow::Result<()> {
-        let Channel::Matrix(room) = delivery.destination() else {
-            bail!("{} is not a matrix room", delivery.destination());
+    async fn send(
+        &self,
+        id: MessageId,
+        message: &Message,
+        destination: &Channel,
+    ) -> anyhow::Result<()> {
+        let Channel::Matrix(room) = destination else {
+            bail!("{destination} is not a matrix room");
         };
-        let room_id = RoomId::parse(room.id())?;
-        let Some(room) = self.client.get_room(&room_id) else {
-            bail!("unknown room {room_id}");
-        };
+        let room = known_room(&self.client, room)?;
         if room.state() != RoomState::Joined {
-            bail!("not joined to {room_id}");
+            bail!("not joined to {}", room.room_id());
         }
 
-        let txn_id = OwnedTransactionId::from(format!("irc-bridge-{}", delivery.id()));
-        room.send(RoomMessageEventContent::text_plain(
-            delivery.message().relay_text(),
-        ))
-        .with_transaction_id(txn_id)
-        .await?;
+        let txn_id = OwnedTransactionId::from(format!("irc-bridge-{id}"));
+        room.send(RoomMessageEventContent::text_plain(message.relay_text()))
+            .with_transaction_id(txn_id)
+            .await?;
         Ok(())
     }
+}
+
+pub struct MatrixMessageDecryptor {
+    client: Client,
+}
+
+impl MatrixMessageDecryptor {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl MessageDecryptor for MatrixMessageDecryptor {
+    async fn decrypt(&self, message: &EncryptedMessage) -> anyhow::Result<Option<Message>> {
+        let room = known_room(&self.client, message.room())?;
+        let event = Raw::<OriginalSyncRoomEncryptedEvent>::from_json_string(
+            message.event().as_str().to_owned(),
+        )?;
+        let event = room.decrypt_event(&event, None).await?;
+        if let TimelineEventKind::UnableToDecrypt { utd_info, .. } = &event.kind {
+            bail!("unable to decrypt: {:?}", utd_info.reason);
+        }
+        let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+            SyncMessageLikeEvent::Original(event),
+        ))) = event.raw().deserialize()
+        else {
+            return Ok(None);
+        };
+        Ok(message_content(&event.content.msgtype)
+            .map(|(kind, body)| message.decrypted(kind, body)))
+    }
+}
+
+pub fn message_content(msgtype: &MessageType) -> Option<(MessageKind, MessageBody)> {
+    let (kind, body) = match msgtype {
+        MessageType::Emote(emote) => (MessageKind::Action, emote.body.clone()),
+        msgtype @ (MessageType::Image(_)
+        | MessageType::File(_)
+        | MessageType::Video(_)
+        | MessageType::Audio(_)) => (
+            MessageKind::Normal,
+            format!(
+                "[{}] {}",
+                msgtype.msgtype().trim_start_matches("m."),
+                msgtype.body()
+            ),
+        ),
+        msgtype => (MessageKind::Normal, msgtype.body().to_owned()),
+    };
+    Some((kind, MessageBody::new(&body).ok()?))
+}
+
+fn known_room(client: &Client, room: &MatrixRoom) -> anyhow::Result<Room> {
+    let room_id = RoomId::parse(room.id())?;
+    client
+        .get_room(&room_id)
+        .with_context(|| format!("unknown room {room_id}"))
 }
